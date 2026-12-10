@@ -274,10 +274,10 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
     return selection === "Inicio: recordatorio" && reasons.some((reason) => reason.kind === "recordatorio" && reason.date === todayKey);
   };
   const homeMetrics = [
-    { label: "Casos con pendientes", filter: "Inicio: atención" },
-    { label: "Plazos y alertas hasta 7 días", filter: "Inicio: vencimiento" },
-    { label: "Esperando respuesta", filter: "Inicio: respuesta" },
-    { label: "Recordatorios de hoy", filter: "Inicio: recordatorio" },
+    { label: "Casos con pendientes", filter: "Inicio: atención", color: "border-t-blue-500 bg-blue-50 text-blue-950 hover:bg-blue-100" },
+    { label: "Plazos y alertas hasta 7 días", filter: "Inicio: vencimiento", color: "border-t-amber-500 bg-amber-50 text-amber-950 hover:bg-amber-100" },
+    { label: "Esperando respuesta", filter: "Inicio: respuesta", color: "border-t-violet-500 bg-violet-50 text-violet-950 hover:bg-violet-100" },
+    { label: "Recordatorios de hoy", filter: "Inicio: recordatorio", color: "border-t-emerald-500 bg-emerald-50 text-emerald-950 hover:bg-emerald-100" },
   ].map((metric) => ({ ...metric, count: scopedCases.filter((item) => homeMatches(item, metric.filter)).length }));
   const displayHomeCases = scopedCases.filter((item) => followUps.has(item.id))
     .sort((a, b) => (followUps.get(a.id)?.[0]?.date || "9999").localeCompare(followUps.get(b.id)?.[0]?.date || "9999"));
@@ -1339,7 +1339,7 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
       </aside>
 
       <div className="min-w-0 transition-[margin] duration-200 motion-reduce:transition-none lg:ml-[var(--bv-sidebar-width)]">
-        <header className="border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+        <header className={cn("border-b px-4 py-3 sm:px-6", activeSection === "inicio" ? "border-blue-100 bg-[#f4f8fd]" : "border-slate-200 bg-white")}>
           <div className="mx-auto flex max-w-[1500px] items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="text-[10px] font-medium uppercase text-slate-500">{active.eyebrow}</p>
@@ -1359,8 +1359,15 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
         <main className="mx-auto min-w-0 max-w-[1500px] px-3 pt-3 pb-9 sm:px-5">
           <p className="mb-2 max-w-3xl text-xs leading-5 text-slate-500">{active.description}</p>
           {activeSection === "inicio" && (
-            <section className="mb-3 grid grid-cols-2 border-y border-slate-200 sm:grid-cols-4">
-              {homeMetrics.map((metric, index) => <button key={metric.label} type="button" onClick={() => openHomeMetric(metric.filter)} className={cn("group py-3 text-left hover:bg-slate-50", index > 0 && "border-l border-slate-200 pl-4")}><p className="text-[11px] text-slate-500 group-hover:text-[#315875]">{metric.label} <span aria-hidden="true">↗</span></p><p className="mt-0.5 text-xl font-semibold text-slate-900">{metric.count}</p></button>)}
+            <section aria-label="Indicadores de inicio" className="mb-3 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-slate-200 bg-slate-200 sm:grid-cols-4">
+              {homeMetrics.map((metric) => (
+                <button key={metric.filter} type="button" onClick={() => openHomeMetric(metric.filter)} className={cn("flex min-w-0 flex-col gap-1 border-t-2 px-3 py-2.5 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#16467a] sm:px-4", metric.color)}>
+                  <span className="flex w-full items-start justify-between gap-2 text-[11px] font-medium leading-4">
+                    {metric.label}<span aria-hidden="true" className="shrink-0 opacity-70">↗</span>
+                  </span>
+                  <span className="mt-auto text-xl font-semibold leading-7 tabular-nums">{metric.count}</span>
+                </button>
+              ))}
             </section>
           )}
 
@@ -1388,7 +1395,9 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
             {activeSection !== "configuracion" && <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 py-2">
               <div className="flex flex-wrap items-center gap-1">
                 {filterOptions[activeSection].map((item) => (
-                  <button key={item} type="button" onClick={() => { setFilter(item); setHomeDrilldownScope(null); if (activeSection === "casos" && item === "Todos") { setCaseStatusFilter(""); setCaseTypeFilter(""); } if (activeSection === "calendario" && item === "Hoy") { setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1)); setCalendarSelectedDate(todayKey); } }} aria-pressed={filter === item} className={cn("px-2.5 py-1.5 text-[11px]", filter === item ? "bg-[#e9edf1] font-medium text-[#10263C]" : "text-slate-500 hover:bg-slate-100")}>{item === "Juan" ? "Juan Pablo" : item}</button>
+                  <button key={item} type="button" onClick={() => { setFilter(item); setHomeDrilldownScope(null); if (activeSection === "casos" && item === "Todos") { setCaseStatusFilter(""); setCaseTypeFilter(""); } if (activeSection === "calendario" && item === "Hoy") { setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1)); setCalendarSelectedDate(todayKey); } }} aria-pressed={filter === item} className={cn("px-2.5 py-1.5 text-[11px]", activeSection === "inicio"
+                    ? "rounded-md text-slate-600 hover:bg-blue-50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700 aria-pressed:bg-blue-100 aria-pressed:font-semibold aria-pressed:text-blue-900"
+                    : filter === item ? "bg-[#e9edf1] font-medium text-[#10263C]" : "text-slate-500 hover:bg-slate-100")}>{item === "Juan" ? "Juan Pablo" : item}</button>
                 ))}
                 {activeSection === "casos" && homeDrilldownScope && <button type="button" onClick={() => setHomeDrilldownScope(null)} className="border border-slate-300 px-2 py-1 text-[10px] text-slate-600">{homeDrilldownScope} ×</button>}
               </div>
@@ -1432,14 +1441,14 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
               <div className="overflow-x-auto"><table className="w-full min-w-[720px] text-left"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["", "Tarea", "Caso vinculado", "Responsable", "Prioridad", "Fecha límite", "Estado"].map((heading) => <th key={heading} className="px-2.5 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{pageRows(visibleTasks).map((task) => { const linkedCase = caseRecords.find((item) => item.id === task.caseId); return <tr key={task.id} className={cn("hover:bg-slate-50", task.done && "text-slate-400")}><td className="w-8 px-2.5 py-2"><input type="checkbox" checked={task.done} aria-label={task.done ? "Marcar tarea pendiente" : "Completar tarea"} onChange={(event) => toggleTask(task, event.target.checked)} /></td><td className={cn("max-w-64 truncate px-2.5 py-2 text-xs font-medium", task.done ? "line-through" : "text-slate-900")}>{task.title}{task.sourceNoteDate && <span className="mt-0.5 block text-[10px] text-slate-500">Encargo anotado el {displayDate(task.sourceNoteDate)}</span>}</td><td className="px-2.5 py-2"><button onClick={() => { if (linkedCase) { setSelectedCaseId(linkedCase.id); setCaseTab("Propiedades"); } }} className="max-w-52 truncate text-left text-xs text-[#315875] hover:underline">{linkedCase?.client ?? "Caso eliminado"}</button></td><td className="px-2.5 py-2 text-xs text-slate-600">{displayPlatformPerson(task.owner)}</td><td className="px-2.5 py-2 text-xs text-slate-600">{task.priority}</td><td className="px-2.5 py-2 text-xs text-slate-600">{task.dueDate || "Sin fecha"}{task.dueTime ? " " + task.dueTime : ""}</td><td className="px-2.5 py-2 text-xs text-slate-500">{task.done ? `Completada${task.completedBy ? ` por ${task.completedBy}` : ""}` : "Pendiente"}</td></tr>; })}{visibleTasks.length === 0 && <tr><td colSpan={7} className="px-3 py-4 text-center text-xs text-slate-500">{tasks.length ? "No hay tareas para estos filtros." : "Todavía no hay tareas."} <button onClick={() => setShowNewTask(true)} className="ml-1 font-medium text-[#315875] hover:underline">Crear tarea</button></td></tr>}</tbody></table></div>
             ) : activeSection === "inicio" ? (
               <div>
-                <h2 className="border-b border-slate-200 py-2 text-sm font-semibold text-slate-900">Pendientes por expediente</h2>
+                <h2 className="bg-[#10263C] px-3 py-2 text-sm font-semibold text-white">Pendientes por expediente</h2>
                 <div className="divide-y divide-slate-100">{pageRows(displayHomeCases).map((item) => {
                   const reasons = followUps.get(item.id) ?? [];
-                  return <article key={item.id} className="grid gap-2 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
-                    <div className="min-w-0"><button type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="text-left text-xs font-semibold text-slate-900 hover:underline">{item.client}</button><p className="mt-0.5 text-[11px] text-slate-500">{item.id} · {item.type}</p></div>
+                  return <article key={item.id} className="grid gap-2 px-3 py-3 even:bg-[#f7faff] hover:bg-blue-50 focus-within:bg-blue-50 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
+                    <div className="min-w-0"><button type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="text-left text-xs font-semibold text-[#10263C] hover:text-blue-800 hover:underline">{item.client}</button><p className="mt-0.5 text-[11px] text-slate-500">{item.id} · {item.type}</p></div>
                     <ul className="space-y-1">{reasons.map((reason, index) => <li key={index} className="flex flex-wrap items-baseline justify-between gap-x-3 text-xs">
                       <button type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab(reason.kind === "tarea" ? "Tareas" : "Propiedades"); }} className="text-left text-slate-700 hover:underline">{reason.kind === "tarea" ? "Tarea · " : ""}{reason.label}</button>
-                      {reason.date ? <time dateTime={reason.date} className={cn("tabular-nums", reason.date < todayKey ? "font-semibold text-red-800" : "text-slate-500")}>{reason.date < todayKey ? "Vencido · " : ""}{displayDate(reason.date)}{reason.time ? " · " + reason.time : ""}</time> : <span className="text-[11px] text-slate-500">Sin fecha límite</span>}
+                      {reason.date ? <time dateTime={reason.date} className={cn("whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums", reason.date < todayKey ? "bg-red-100 text-red-900" : "bg-amber-100 text-amber-950")}>{reason.date < todayKey ? "Vencido · " : ""}{displayDate(reason.date)}{reason.time ? " · " + reason.time : ""}</time> : <span className="text-[11px] text-slate-500">Sin fecha límite</span>}
                     </li>)}</ul>
                   </article>;
                 })}{!displayHomeCases.length && <p className="py-4 text-xs text-slate-500">No hay pendientes para estos filtros.</p>}</div>
