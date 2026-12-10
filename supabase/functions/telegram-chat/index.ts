@@ -1,4 +1,5 @@
-type PlatformCase = { id: string; client: string; owners: string[]; dueDate?: string; alertDate?: string; alertDismissedKey?: string; alertMessage?: string; deadlineLabel?: string; history: Record<string, unknown>[] };
+type TelegramFiling = { number: string; kind: string };
+type PlatformCase = { id: string; client: string; nationalId?: string; phone?: string; clientCity?: string; filingCity?: string; filings?: TelegramFiling[]; type?: string; status?: string; counterparty?: string[]; customValues?: Record<string, string>; stageTabs?: string[]; fees?: string; paid?: string; alert?: string; notes?: string[]; driveUrl?: string; owners: string[]; dueDate?: string; alertDate?: string; alertDismissedKey?: string; alertMessage?: string; deadlineLabel?: string; history: Record<string, unknown>[] };
 type PlatformTask = { id: string; caseId: string; title: string; owner: string; priority: 'Alta' | 'Media' | 'Baja'; dueDate: string; dueTime?: string; done: boolean; createdAt: string; createdAtIso?: string; completedBy?: string; source?: string };
 type PlatformAlert = { id: string; caseId: string; title: string; date: string; time?: string; url?: string; owner: string; createdAt: string; createdAtIso?: string; done?: boolean; completedBy?: string; source?: string };
 type Snapshot = { cases: PlatformCase[]; tasks: PlatformTask[]; alerts: PlatformAlert[]; [key: string]: unknown };
@@ -33,7 +34,8 @@ async function database(path: string, init: RequestInit = {}) {
     },
   });
   if (!response.ok) throw new Error(`Supabase ${response.status}: ${await response.text()}`);
-  return response.status === 204 ? null : response.json();
+  const body = await response.text();
+  return body ? JSON.parse(body) : null;
 }
 
 async function reply(message: TelegramMessage, text: string, mode?: 'menu' | 'prompt') {
@@ -83,6 +85,99 @@ function parseCreate(text: string) {
   const parts = text.split('|').map((part) => part.trim());
   if (parts.length < 3 || parts.length > 4 || !parts[0] || !parts[1] || !validDate(parts[2]) || (parts[3] && !/^([01]\d|2[0-3]):[0-5]\d$/.test(parts[3]))) return null;
   return { caseId: parts[0], title: parts[1], date: parts[2], time: parts[3] || '' };
+}
+
+function place(value: string): string {
+  const key = value.normalize('NFD').replace(/\p{M}/gu, '').trim().toLocaleLowerCase('es-CO').replace(/\s+/g, ' ');
+  const known: Record<string, string> = { popaya: 'Popayán', popayan: 'Popayán', bogota: 'Bogotá', 'bogota dc': 'Bogotá', 'bogota d.c.': 'Bogotá', jamundi: 'Jamundí', 'santiago de cali': 'Cali', medellin: 'Medellín', cucuta: 'Cúcuta', piendamo: 'Piendamó', ibague: 'Ibagué', patia: 'Patía', timbio: 'Timbío' };
+  if (known[key]) return known[key];
+  if (!/^[\p{L}][\p{L} -]{1,60}$/u.test(value) || /\b(?:o|pendiente|sin ciudad|por definir|no se|no aplica)\b/i.test(key)) return '';
+  return value.toLocaleLowerCase('es-CO').split(' ').filter(Boolean).map((word, index) => index && /^(?:de|del|la|las|el|los)$/.test(word) ? word : word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+}
+
+function filing(value: string): TelegramFiling | null {
+  const digits = value.replace(/\D/g, '');
+  if (/^[\d. -]+$/.test(value) && /^\d{12}(?:19|20)\d{2}\d{7}$/.test(digits)) return { number: digits, kind: 'Judicial' };
+  const petition = value.match(/^((?:19|20)\d{2})\s*[-_]\s*(\d{5,10})$/);
+  if (petition) return { number: `${petition[1]}-${petition[2]}`, kind: 'Administrativo' };
+  return /^[\dA-Za-z -]{3,50}$/.test(value) && /\d/.test(value) ? { number: value, kind: 'Referencia abreviada' } : null;
+}
+
+const newCaseFormat = 'Formato de nuevo caso:\n/crear_caso Nombre | Cédula | Celular | Tipo de proceso | Contrapartes separadas con coma | Ciudad del cliente | Ciudad del trámite | Radicado | Pestaña\nPuedes omitir los cuatro últimos datos.';
+const updateCaseFormat = 'Formato de actualización:\n/editar_caso BV-123 | ciudad cliente | Popayán\n/editar_caso BV-123 | ciudad trámite | Cali\n/editar_caso BV-123 | radicado | Número\n/editar_caso BV-123 | etapa | Ejecutivos';
+
+function caseStage(value: string) {
+  const fold = value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim();
+  if (/^expedientes?$/.test(fold)) return { stored: 'Expediente', tab: 'Expedientes' };
+  if (/^(?:procesos? judicial(?:es)?|procesos? judi\.?)$/.test(fold)) return { stored: 'Proceso judicial', tab: 'Procesos judiciales' };
+  if (/^(?:proceso )?ejecutivos?$/.test(fold)) return { stored: 'Proceso ejecutivo', tab: 'Ejecutivos' };
+  if (fold === 'costas') return { stored: 'Costas', tab: 'Costas' };
+  return null;
+}
+
+async function saveTelegramCase(argument: string, message: TelegramMessage, actor: string) {
+  const [name, id, mobile, type, parties, origin = '', venue = '', number = '', stageText = 'Expedientes', ...extra] = argument.split('|').map((part) => part.trim());
+  if (!name || !id || !mobile || !type || !parties || extra.length) return newCaseFormat;
+  const nationalId = id.replace(/[. ]/g, '');
+  const phone = mobile.replace(/[. -]/g, '');
+  if (!/^\d{5,11}$/.test(nationalId) || !/^\+?\d{7,15}$/.test(phone)) throw new CommandError('Revisa la cédula y el celular.');
+  const clientCity = origin ? place(origin) : '';
+  const filingCity = venue ? place(venue) : '';
+  const initialFiling = number ? filing(number) : null;
+  if ((origin && !clientCity) || (venue && !filingCity) || (number && !initialFiling)) throw new CommandError('Revisa las ciudades o el número de radicación.');
+  const stage = caseStage(stageText || 'Expedientes');
+  if (!stage) throw new CommandError('La pestaña debe ser Expedientes, Procesos judiciales, Ejecutivos o Costas.');
+  return mutate((data) => {
+    const catalog = Array.isArray(data.counterparties) ? data.counterparties as string[] : [];
+    const counterparty = [...new Set(parties.split(',').map((part) => part.trim()).filter(Boolean).map((part) => catalog.find((name) => name.localeCompare(part, 'es', { sensitivity: 'base' }) === 0) ?? part))].sort((a, b) => a.localeCompare(b, 'es'));
+    if (!counterparty.length) throw new CommandError('Indica por lo menos una contraparte.');
+    const filings = initialFiling ? [initialFiling] : [];
+    if (initialFiling && data.cases.some((item) => item.filings?.some((existing) => existing.number === initialFiling.number) || item.customValues?.local_radicado === initialFiling.number)) {
+      throw new CommandError('El radicado ya existe. Usa /editar_caso para actualizar el expediente correcto.');
+    }
+    const item: PlatformCase = {
+      id: `BV-TG-${crypto.randomUUID()}`, client: name.toLocaleUpperCase('es-CO'), nationalId, phone, type, counterparty, clientCity, filingCity, filings, customValues: { local_tipo: stage.stored }, stageTabs: [stage.tab],
+      owners: [actor], status: 'Prospecto', alert: 'Sin alerta', alertDate: '', dueDate: '', fees: '', paid: '', notes: [], driveUrl: '',
+      history: [auditEntry(actor, 'Creó caso desde Telegram', 'Expediente inicial', message.from?.id)],
+    };
+    data.cases = [item, ...data.cases];
+    data.counterparties = [...new Set([...catalog, ...counterparty])].sort((a, b) => a.localeCompare(b, 'es'));
+    if (Array.isArray(data.processTypes) && !(data.processTypes as string[]).includes(type)) data.processTypes = [...data.processTypes, type];
+    return { data, response: `Creé el expediente ${item.id}.${clientCity ? '\nCiudad del cliente: ' + clientCity : ''}${filingCity ? '\nCiudad del trámite: ' + filingCity : ''}${initialFiling ? '\nRadicación: ' + initialFiling.number : ''}` };
+  });
+}
+
+async function editTelegramCase(argument: string, message: TelegramMessage, actor: string) {
+  const [id, rawField, value, ...extra] = argument.split('|').map((part) => part.trim());
+  if (!/^BV-[\w-]+$/i.test(id) || !rawField || !value || extra.length) return updateCaseFormat;
+  const field = rawField.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  const fieldName = /^(?:ciudad (?:del )?cliente|ciudad de residencia)$/.test(field) ? 'clientCity' : /^(?:ciudad (?:del )?tramite|ciudad de la demanda)$/.test(field) ? 'filingCity' : /^radicad[oa]$|^radicacion$/.test(field) ? 'filings' : /^(?:etapa|pestana)$/.test(field) ? 'stage' : '';
+  if (!fieldName) return updateCaseFormat;
+  return mutate((data) => {
+    const item = data.cases.find((entry) => entry.id.toLowerCase() === id.toLowerCase());
+    if (!item) throw new CommandError('No encontré ese expediente. Comprueba el código BV.');
+    const label = fieldName === 'clientCity' ? 'Ciudad del cliente' : fieldName === 'filingCity' ? 'Ciudad del trámite' : fieldName === 'stage' ? 'Pestaña principal' : 'Radicación';
+    let shown = '';
+    if (fieldName === 'filings') {
+      const entry = filing(value);
+      if (!entry) throw new CommandError('Revisa el número de radicación.');
+      if (item.filings?.some((row) => row.number === entry.number)) throw new CommandError('Esa radicación ya figura en el expediente.');
+      item.filings = [...(item.filings ?? []), entry];
+      shown = entry.number;
+    } else if (fieldName === 'stage') {
+      const stage = caseStage(value);
+      if (!stage) throw new CommandError('La pestaña debe ser Expedientes, Procesos judiciales, Ejecutivos o Costas.');
+      item.customValues = { ...item.customValues, local_tipo: stage.stored };
+      item.stageTabs = [...new Set([...(item.stageTabs ?? []), stage.tab])];
+      shown = stage.tab;
+    } else {
+      shown = place(value);
+      if (!shown) throw new CommandError('Escribe una sola ciudad.');
+      item[fieldName] = shown;
+    }
+    item.history = [auditEntry(actor, 'Actualizó expediente desde Telegram', `${label}: ${shown}`, message.from?.id), ...(item.history ?? [])];
+    return { data, response: `${id} actualizado. ${label}: ${shown}` };
+  });
 }
 
 function validUrl(value: string): boolean {
@@ -186,6 +281,12 @@ async function handleDraft(message: TelegramMessage, actor: string, draft: Draft
 
 async function handleCommand(message: TelegramMessage, actor: string): Promise<string | null> {
   const text = message.text?.trim() ?? '';
+  const caseCommand = text.match(/^\/(crear_caso|editar_caso)(?:@[\w]+)?(?:\s+([\s\S]*))?$/i);
+  if (caseCommand) {
+    const argument = caseCommand[2] ?? '';
+    if (/contrase[nñ]a|\bpassword\b|\bclave (?:hl|de acceso)\b/i.test(argument)) return 'La contraseña HL se guarda en Datos del cliente dentro de la plataforma.';
+    return caseCommand[1].toLowerCase() === 'crear_caso' ? saveTelegramCase(argument, message, actor) : editTelegramCase(argument, message, actor);
+  }
   if (/^(?:\/menu(?:@[\w]+)?|menu)$/i.test(text)) return 'Elige una opción: Crear tarea o Crear alerta. También puedes escribir /ayuda.';
   if (/^(?:\/cancelar(?:@[\w]+)?|cancelar)$/i.test(text)) {
     if (message.from) await clearDraft(message.from.id);
@@ -206,7 +307,7 @@ async function handleCommand(message: TelegramMessage, actor: string): Promise<s
   }
   const command = naturalDone ? 'hecho' : match![1].toLowerCase();
   const argument = match?.[2]?.trim() ?? '';
-  if (command === 'ayuda') return 'Escribe /menu para crear una tarea o alerta con preguntas.\nTambién puedes usar:\n/tarea BV-123 | Descripción | AAAA-MM-DD | HH:MM\n/alerta BV-123 | Descripción | AAAA-MM-DD | HH:MM\nPara detener avisos, responde a uno del bot con /hecho o “tarea realizada”. La hora es opcional.';
+  if (command === 'ayuda') return 'Escribe /menu para crear una tarea o alerta con preguntas.\nTambién puedes usar:\n/tarea BV-123 | Descripción | AAAA-MM-DD | HH:MM\n/alerta BV-123 | Descripción | AAAA-MM-DD | HH:MM\nPara detener avisos, responde a uno del bot con /hecho o “tarea realizada”. La hora es opcional.\nPara expedientes usa /crear_caso o /editar_caso para ver el formato.';
   if (command === 'hecho') {
     const target = await deliveryFor(message, argument);
     if (!target) return 'Responde directamente a un aviso del bot con /hecho para indicar cuál terminaste.';

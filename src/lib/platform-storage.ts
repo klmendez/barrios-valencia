@@ -1,4 +1,5 @@
 import type { PlatformSnapshot } from "./platform-types";
+import { caseCounterparties, normalizeCounterpartyCatalog } from "./case-counterparties.mjs";
 
 const arrayKeys = ["cases", "caseFields", "caseColumnOrder", "deletedCases", "tasks", "alerts", "payments", "documents", "statuses", "processTypes", "counterparties", "documentCategories"] as const;
 
@@ -9,14 +10,18 @@ export function readPlatformSnapshot(value: unknown, defaults: PlatformSnapshot)
   for (const key of arrayKeys) {
     if (input[key] !== undefined && !Array.isArray(input[key])) throw new Error(`Campo inválido: ${key}`);
   }
+  if (Array.isArray(input.counterparties) && input.counterparties.some((item) => typeof item !== "string")) throw new Error("Catálogo de contrapartes inválido");
+  if (input.cases.some((item) => !item || typeof item !== "object" || (item.counterparty !== undefined && typeof item.counterparty !== "string" && (!Array.isArray(item.counterparty) || item.counterparty.some((name: unknown) => typeof name !== "string"))))) throw new Error("Contrapartes de expedientes inválidas");
   if (Array.isArray(input.caseFields) && input.caseFields.some((field) => !field || typeof field !== "object" || typeof field.id !== "string" || typeof field.name !== "string" || !["text", "number", "date", "select"].includes(field.type) || !Array.isArray(field.options) || field.options.some((option: unknown) => typeof option !== "string"))) throw new Error("Columnas personalizadas inválidas");
   if (Array.isArray(input.caseColumnOrder) && input.caseColumnOrder.some((id) => typeof id !== "string")) throw new Error("Orden de columnas inválido");
   if (Array.isArray(input.deletedCases) && input.deletedCases.some((entry) => !entry || typeof entry !== "object" || !entry.case || typeof entry.case.id !== "string" || !Array.isArray(entry.case.history) || typeof entry.deletedTimestamp !== "number" || typeof entry.deletedBy !== "string")) throw new Error("Historial de casos eliminados inválido");
   if (Array.isArray(input.alerts) && input.alerts.some((entry) => !entry || typeof entry !== "object" || typeof entry.id !== "string" || typeof entry.caseId !== "string" || typeof entry.title !== "string" || typeof entry.date !== "string" || typeof entry.owner !== "string")) throw new Error("Alertas de calendario inválidas");
   if (input.statusColors !== undefined && (!input.statusColors || typeof input.statusColors !== "object" || Array.isArray(input.statusColors))) throw new Error("Colores inválidos");
   const result = input as Partial<PlatformSnapshot>;
+  const cases = result.cases ?? [];
+  const catalog = result.counterparties ?? defaults.counterparties;
   return {
-    cases: result.cases ?? [],
+    cases,
     caseFields: result.caseFields ?? [],
     caseColumnOrder: result.caseColumnOrder ?? [],
     deletedCases: result.deletedCases ?? [],
@@ -27,7 +32,7 @@ export function readPlatformSnapshot(value: unknown, defaults: PlatformSnapshot)
     processTypes: result.processTypes?.length ? result.processTypes : defaults.processTypes,
     payments: result.payments ?? [],
     documents: result.documents ?? [],
-    counterparties: result.counterparties?.length ? result.counterparties : defaults.counterparties,
+    counterparties: normalizeCounterpartyCatalog([...catalog, ...cases.flatMap((item) => caseCounterparties(item.counterparty))]),
     documentCategories: result.documentCategories?.length ? result.documentCategories : defaults.documentCategories,
   };
 }
@@ -56,7 +61,7 @@ export function mergeLocalOnlyRecords(remote: PlatformSnapshot, local: PlatformS
     statuses: [...new Set([...remote.statuses, ...local.statuses])],
     statusColors: { ...local.statusColors, ...remote.statusColors },
     processTypes: [...new Set([...remote.processTypes, ...local.processTypes])],
-    counterparties: [...new Set([...remote.counterparties, ...local.counterparties])],
+    counterparties: normalizeCounterpartyCatalog([...remote.counterparties, ...local.counterparties]),
     documentCategories: [...new Set([...remote.documentCategories, ...local.documentCategories])],
   };
   const caseCollisions = local.cases.filter((item) => {

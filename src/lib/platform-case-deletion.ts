@@ -39,7 +39,7 @@ export function caseActivity(snapshot: PlatformSnapshot): CaseActivityEntry[] {
       `Cédula: ${item.nationalId || "Sin registrar"}`,
       `Tipo: ${item.type}`,
       `Estado: ${item.status}`,
-      `Contraparte: ${item.counterparty}`,
+      `Contrapartes: ${Array.isArray(item.counterparty) ? item.counterparty.join(" · ") : item.counterparty}`,
       `Responsable: ${item.owners.join(", ") || "Sin registrar"}`,
       `Honorarios: ${item.fees || "Sin registrar"}`,
       `Pagado: ${item.paid || "Sin registrar"}`,

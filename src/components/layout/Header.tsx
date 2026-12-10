@@ -32,16 +32,14 @@ export function Header() {
     <>
       <header
         className={cn(
-          "fixed top-0 left-0 right-0 z-50 transition-all duration-300",
-          isTransparent
-            ? "bg-transparent text-[#152A42]"
-            : "bg-[#152A42] text-white shadow-md",
+          "fixed top-0 left-0 right-0 z-50 border-b border-[#152A42]/10 bg-[#f8f8f6]/85 text-[#152A42] backdrop-blur-xl transition-all duration-300",
+          !isTransparent && "shadow-[0_4px_24px_rgba(21,42,66,0.05)]",
         )}
       >
         <Container className="flex h-20 items-center gap-6 px-5 sm:px-8 lg:px-40 xl:px-48 max-w-none">
           <Link href="/" className="flex items-center gap-3" aria-label="Barrios Valencia Abogados">
             <Image
-              src={isTransparent ? "/brand/icono_fondoclaro.PNG" : "/brand/icono_fondooscuro.PNG"}
+              src="/brand/icono_fondoclaro.PNG"
               alt="Barrios Valencia logo"
               width={200}
               height={90}
@@ -54,7 +52,7 @@ export function Header() {
               serviceSections={serviceSections}
               primaryLinks={primaryNavLinks}
               cta={ctaLink}
-              tone={isTransparent ? "dark" : "light"}
+              tone="dark"
               onOpenMobile={() => setMobileOpen(true)}
             />
           </div>

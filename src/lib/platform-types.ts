@@ -1,19 +1,34 @@
+export type CounterpartyValue = string | string[];
+export type CaseFiling = { number: string; kind: string; date?: string; note?: string; url?: string; stage?: string };
 export type CaseAnnotation = { date: string; reference: string; text: string; by: string; reminderDate?: string };
 export type CustomCaseField = { id: string; name: string; type: "text" | "number" | "date" | "select"; options: string[] };
 
 export type CaseRecord = {
   id: string;
   client: string;
+  priority?: boolean;
+  clientCity?: string;
+  filingCity?: string;
+  filings?: CaseFiling[];
+  filingNotes?: string[];
+  stageTabs?: string[];
   nationalId?: string;
   phone?: string;
+  additionalPhones?: string[];
+  additionalPhoneLabels?: Record<string, string>;
   email?: string;
   relativeName?: string;
   relativePhone?: string;
   relativeRelationship?: string;
-  counterparty: string;
+  counterparty: CounterpartyValue;
+  counterpartyNote?: string;
+  counterpartySourceDate?: string;
+  counterpartySourceReference?: string;
   type: string;
+  caseSubject?: string;
   owners: string[];
   status: string;
+  statusSourceDate?: string;
   alert: string;
   alertDate: string;
   deadlineLabel?: string;
@@ -28,14 +43,15 @@ export type CaseRecord = {
   annotations?: CaseAnnotation[];
   nextPaymentDate?: string;
   driveUrl: string;
+  driveFolderUrl?: string;
   history: CaseHistoryEntry[];
   customValues?: Record<string, string>;
 };
 
 export type CaseHistoryEntry = { at: string; timestamp?: number; by: string; action: string; detail: string; undo?: { values?: Partial<Omit<CaseRecord, "id" | "history">>; deleteCase?: boolean; paymentId?: string; documentId?: string; taskCreateId?: string; taskState?: { id: string; done: boolean; completedBy?: string } } };
 export type PaymentRecord = { id: string; caseId: string; amount: number; date: string; note: string; by: string };
-export type DocumentRecord = { id: string; caseId: string; name: string; category: string; url: string; addedAt: string; by: string };
-export type TaskRecord = { id: string; title: string; caseId: string; owner: string; priority: "Alta" | "Media" | "Baja"; dueDate: string; dueTime?: string; done: boolean; createdAt: string; createdAtIso?: string; completedBy?: string; source?: "telegram" };
+export type DocumentRecord = { id: string; caseId: string; name: string; category: string; url: string; addedAt: string; by: string; driveFileId?: string };
+export type TaskRecord = { id: string; title: string; caseId: string; owner: string; priority: "Alta" | "Media" | "Baja"; dueDate: string; dueTime?: string; done: boolean; createdAt: string; createdAtIso?: string; completedBy?: string; source?: "telegram" | "annotation"; sourceNoteDate?: string; sourceNoteReference?: string };
 export type CalendarAlertRecord = { id: string; caseId: string; title: string; date: string; time?: string; url?: string; owner: string; createdAt: string; createdAtIso?: string; done?: boolean; completedBy?: string; source?: "telegram" };
 export type DeletedCaseRecord = { case: CaseRecord; caseFields: CustomCaseField[]; tasks: TaskRecord[]; alerts: CalendarAlertRecord[]; payments: PaymentRecord[]; documents: DocumentRecord[]; deletedAt: string; deletedTimestamp: number; deletedBy: string; reason: "manual" | "undo_creation" };
 

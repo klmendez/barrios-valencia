@@ -1,3 +1,5 @@
+import { caseCitiesFromText, filingNumbers, normalizeCaseCity } from "./case-filing.mjs";
+
 export type CaseDraft = {
   client?: string;
   nationalId?: string;
@@ -5,11 +7,14 @@ export type CaseDraft = {
   type?: string;
   counterparty?: string;
   owner?: string;
+  clientCity?: string;
+  filingCity?: string;
+  filingNumber?: string;
   indemnityStage?: "category" | "pension" | "accident";
 };
 
 export type RequiredCaseField = "client" | "nationalId" | "phone" | "type" | "counterparty";
-export type CaseUpdateField = "status" | "owner" | "phone" | "email" | "counterparty" | "type" | "note";
+export type CaseUpdateField = "status" | "owner" | "phone" | "email" | "counterparty" | "type" | "note" | "clientCity" | "filingCity" | "filings";
 export type ParsedCaseUpdate = { field?: CaseUpdateField; value?: string };
 
 const fieldOrder: RequiredCaseField[] = ["client", "nationalId", "phone", "type", "counterparty"];
@@ -19,7 +24,7 @@ export const fieldQuestions: Record<RequiredCaseField, string> = {
   nationalId: "¿Cuál es su número de cédula?",
   phone: "¿Cuál es el celular del cliente?",
   type: "¿Qué trámite va a llevar el caso? Por ejemplo, indemnización sustitutiva, reliquidación pensional o pensión de sobrevivientes. «Pendiente» sería el estado, no el tipo de proceso.",
-  counterparty: "¿Cuál es la entidad o contraparte?",
+  counterparty: "¿Quiénes son las contrapartes? Puedes indicar más de una.",
 };
 
 const indemnityCategoryQuestion = "¿Qué clase de indemnización es? Por ejemplo: sustitutiva de una pensión, por despido o por accidente. Si es sustitutiva, también necesito saber si corresponde a vejez, invalidez o sobrevivientes.";
@@ -63,7 +68,7 @@ export function isUpdateCaseRequest(message: string) {
   const value = normalizeAssistantText(message);
   if (/\b(actualizar|actualiza|acutalizar|acutaliza|actulizar|actuliza)\b/.test(value)) return true;
   return /\b(editar|edita|modificar|modifica|cambiar|cambia|asignar|asigna)\b/.test(value)
-    && /\b(caso|casos|expediente|expedientes|estado|responsable)\b/.test(value);
+    && /\b(caso|casos|expediente|expedientes|estado|responsable|ciudad|radicado|radicacion)\b/.test(value);
 }
 
 export function isFullPaymentMessage(message: string) {
@@ -76,15 +81,24 @@ export function isFullPaymentMessage(message: string) {
 
 export function parseCaseUpdate(message: string, statuses: string[], processTypes: string[], counterparties: string[], activeUser: string, expected?: CaseUpdateField): ParsedCaseUpdate {
   const normalized = normalizeAssistantText(message);
+  const cities = caseCitiesFromText(message);
   const field: CaseUpdateField | undefined = expected
-    ?? (/\b(estado|etapa)\b/.test(normalized) ? "status"
+    ?? (/\bciudad (?:del cliente|de (?:residencia|origen))\b/.test(normalized) || cities.clientCity ? "clientCity"
+      : /\bciudad (?:del tramite|de (?:la demanda|radicacion))\b/.test(normalized) || cities.filingCity ? "filingCity"
+      : /\b(radicado|radicacion)\b/.test(normalized) ? "filings"
+      : /\b(estado|etapa)\b/.test(normalized) ? "status"
       : /\b(responsable|asignar|asigna|asignalo|asignaselo)\b/.test(normalized) ? "owner"
         : /\b(celular|telefono|movil)\b/.test(normalized) ? "phone"
           : /\b(correo|email|e-mail)\b/.test(normalized) ? "email"
-            : /\b(entidad|contraparte)\b/.test(normalized) ? "counterparty"
+            : /\b(entidad(?:es)?|contrapartes?)\b/.test(normalized) ? "counterparty"
               : /\b(tipo|proceso|tramite)\b/.test(normalized) ? "type"
                 : /\b(nota|anotacion)\b/.test(normalized) ? "note" : undefined);
   if (!field) return {};
+
+  if (field === "clientCity" || field === "filingCity") {
+    return { field, value: cities[field] || (expected ? normalizeCaseCity(message) : undefined) };
+  }
+  if (field === "filings") return { field, value: filingNumbers(message).map((entry) => entry.number).join(" · ") || undefined };
 
   if (field === "status") {
     const requested = normalized.match(/\b(?:a|en|nuevo estado\s*[:=]?)\s+(.+?)(?:\s+porque\b|$)/)?.[1] ?? normalized;
@@ -101,7 +115,7 @@ export function parseCaseUpdate(message: string, statuses: string[], processType
     return { field, value: digits && digits.length >= 7 ? digits : undefined };
   }
   if (field === "email") return { field, value: message.match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/)?.[0] };
-  if (field === "counterparty") return { field, value: knownOption(message, counterparties) };
+  if (field === "counterparty") return { field, value: namedCounterparties(message, counterparties) };
   if (field === "type") return { field, value: extractIndemnityType(message)?.type ?? findProcessType(message, processTypes) ?? knownOption(message, processTypes.filter((type) => !normalizeAssistantText(type).startsWith("indemnizacion"))) };
   const note = expected === "note" ? message.trim() : message.replace(/^.*?\b(?:nota|anotaci[oó]n)\b\s*(?:diciendo|que diga|:)?\s*/iu, "").trim();
   return { field, value: note && !/^(nota|anotacion)$/i.test(normalizeAssistantText(note)) ? note : undefined };
@@ -118,6 +132,19 @@ function knownOption(message: string, options: string[], aliases: Record<string,
     if (new RegExp(`\\b${phrase}\\b`).test(normalized) && options.includes(option)) return option;
   }
   return [...options].sort((a, b) => b.length - a.length).find((option) => normalized.includes(normalizeAssistantText(option)));
+}
+
+function namedCounterparties(message: string, options: string[]) {
+  const words = (value: string) => normalizeAssistantText(value).replace(/[^a-z0-9]+/g, " ").trim();
+  let remaining = ` ${words(message)} `;
+  const matches: string[] = [];
+  for (const option of [...options].sort((a, b) => b.length - a.length)) {
+    const phrase = ` ${words(option)} `;
+    if (!remaining.includes(phrase)) continue;
+    matches.push(option);
+    remaining = remaining.replaceAll(phrase, " ");
+  }
+  return matches.length ? matches.join(" · ") : undefined;
 }
 
 function isStatusInsteadOfProcess(value: string) {
@@ -159,6 +186,11 @@ function extractIndemnityType(message: string, stage?: CaseDraft["indemnityStage
 
 export function extractCaseDraft(message: string, processTypes: string[], counterparties: string[], awaiting?: RequiredCaseField, activeUser?: string, indemnityStage?: CaseDraft["indemnityStage"]): CaseDraft {
   const draft: CaseDraft = {};
+  const cities = caseCitiesFromText(message);
+  if (cities.clientCity) draft.clientCity = cities.clientCity;
+  if (cities.filingCity) draft.filingCity = cities.filingCity;
+  const filingNumber = filingNumbers(message).map((entry) => entry.number).join(" · ");
+  if (filingNumber) draft.filingNumber = filingNumber;
   const clientMatch = message.match(/(?:\bpara\s+|\bcliente\s*(?::|es)?\s*|\bnombre\s*(?::|es)?\s*)([\p{L}][\p{L}' .-]{2,80}?)(?=\s*[,;.]|\s+(?:con|por|en|c[eé]dula|cc|celular|tel[eé]fono|as[ií]gn|responsable)\b|$)/iu);
   if (clientMatch) draft.client = clientMatch[1].trim();
 
@@ -177,7 +209,7 @@ export function extractCaseDraft(message: string, processTypes: string[], counte
     draft.indemnityStage = indemnity.indemnityStage;
   }
 
-  const counterparty = knownOption(message, counterparties);
+  const counterparty = namedCounterparties(message, counterparties);
   if (counterparty) draft.counterparty = counterparty;
 
   const ownerMatch = normalizeAssistantText(message).match(/\b(?:asign\w*\s+a|responsable\s*[:=]?|lo\s+lleva|la\s+lleva)\s*(juan|luis)\b|^(juan|luis)$/);
@@ -193,7 +225,7 @@ export function extractCaseDraft(message: string, processTypes: string[], counte
       if (leadingName) draft.client = leadingName[1].trim();
     }
     if (awaiting === "type" && !indemnity) draft.type = findProcessType(answer, processTypes);
-    if (awaiting === "counterparty") draft.counterparty = knownOption(answer, counterparties);
+    if (awaiting === "counterparty") draft.counterparty = namedCounterparties(answer, counterparties);
   }
 
   return draft;

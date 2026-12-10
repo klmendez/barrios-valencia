@@ -13,3 +13,8 @@ test("dragging a column one place to the right changes its position", () => {
   assert.deepEqual(moveCaseColumn(["client", "status", "paid"], "client", "status"), ["status", "client", "paid"]);
   assert.deepEqual(moveCaseColumn(["client", "status", "paid"], "paid", "client"), ["paid", "client", "status"]);
 });
+
+test("the new annotation date is next to the client unless the user has moved it", () => {
+  assert.deepEqual(resolveCaseColumnOrder(["status", "client", "paid"], []).slice(0, 4), ["status", "client", "latestAnnotation", "paid"]);
+  assert.deepEqual(resolveCaseColumnOrder(["client", "paid", "latestAnnotation"], []).slice(0, 3), ["client", "paid", "latestAnnotation"]);
+});

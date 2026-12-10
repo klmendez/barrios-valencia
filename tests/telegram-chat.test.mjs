@@ -25,7 +25,7 @@ function chatHarness({ draftTableAvailable = true } = {}) {
     }
     if (path.includes("telegram_processed_updates?") && init.method === "POST") return Response.json([{ update_id: JSON.parse(init.body).update_id }]);
     if (!draftTableAvailable && path.includes("telegram_chat_drafts?")) return Response.json({ message: "table missing" }, { status: 404 });
-    if (path.includes("telegram_chat_drafts?on_conflict") && init.method === "POST") { savedDraft = JSON.parse(init.body); return new Response(null, { status: 204 }); }
+    if (path.includes("telegram_chat_drafts?on_conflict") && init.method === "POST") { savedDraft = JSON.parse(init.body); return new Response(null, { status: 201 }); }
     if (path.includes("telegram_chat_drafts?chat_id=")) {
       if (init.method === "DELETE") { savedDraft = null; return new Response(null, { status: 204 }); }
       return Response.json(savedDraft ? [savedDraft] : []);
@@ -44,6 +44,23 @@ test("chat commands validate date and optional time", () => {
   assert.equal(chat.parseCreate("BV-123 | Audiencia | 2026-02-30"), null);
   assert.equal(chat.parseCreate("BV-123 | Audiencia | 2026-10-15 | 25:00"), null);
   assert.equal(chat.parseCreate("BV-123 | Audiencia | 2026-10-15 | 09:00").time, "09:00");
+});
+
+test("creates and updates case cities and filings independently in Telegram", async () => {
+  const { chat, state } = chatHarness();
+  const response = await chat.handleCommand({ text: "/crear_caso Cliente Prueba | 12345678 | 3001234567 | Pensión | Colpensiones, UGPP | popaya | CALI | 760013105015-20260020300 | Procesos judiciales" }, "Juan Valencia");
+  const item = state.data.cases[0];
+  assert.match(response, /Ciudad del cliente: Popayán.*Ciudad del trámite: Cali/s);
+  assert.equal(item.filings[0].number, "76001310501520260020300");
+  assert.equal(item.stageTabs[0], "Procesos judiciales");
+  await chat.handleCommand({ text: `/editar_caso ${item.id} | ciudad trámite | bogota` }, "Juan Valencia");
+  await chat.handleCommand({ text: `/editar_caso ${item.id} | radicado | 2026-1979614` }, "Juan Valencia");
+  await chat.handleCommand({ text: `/editar_caso ${item.id} | etapa | Ejecutivos` }, "Juan Valencia");
+  assert.equal(state.data.cases[0].filingCity, "Bogotá");
+  assert.equal(state.data.cases[0].clientCity, "Popayán");
+  assert.equal(state.data.cases[0].filings.length, 2);
+  assert.deepEqual(state.data.cases[0].stageTabs, ["Procesos judiciales", "Ejecutivos"]);
+  assert.match(await chat.handleCommand({ text: `/editar_caso ${item.id} | contraseña HL | prueba` }, "Juan Valencia"), /Datos del cliente/);
 });
 
 test("a Telegram task can be created and completed by replying to its reminder", async () => {

@@ -6,7 +6,9 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import { initialPlatformSnapshot } from "@/lib/platform-defaults";
 import { readPlatformSnapshot } from "@/lib/platform-storage";
 import { mergeConcurrentSnapshots } from "@/lib/platform-concurrent-merge";
-import type { PlatformSnapshot } from "@/lib/platform-types";
+import { applyDriveDocumentCommit, type CaseDocumentCommit } from "@/lib/platform-drive-documents";
+import { uploadCaseDocumentToDrive } from "@/lib/case-drive-browser";
+import type { DocumentRecord, PlatformSnapshot } from "@/lib/platform-types";
 import { PlatformWorkspace } from "./PlatformWorkspace";
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -43,6 +45,7 @@ export function CloudPlatformGate() {
   const pendingRef = useRef<Pending | null>(null);
   const rebaseRef = useRef<Rebase | null>(null);
   const busyRef = useRef(false);
+  const flushRef = useRef<Promise<void> | null>(null);
   const stoppedRef = useRef(false);
   const latestPending = () => pendingRef.current as Pending | null;
 
@@ -113,45 +116,53 @@ export function CloudPlatformGate() {
     setPhase("login");
   };
 
-  const flush = useCallback(async () => {
-    if (!supabase || busyRef.current || stoppedRef.current) return;
+  const flush = useCallback((): Promise<void> => {
+    if (flushRef.current) return flushRef.current;
+    if (!supabase || stoppedRef.current) return Promise.resolve();
+    const db = supabase;
     busyRef.current = true;
-    while (pendingRef.current) {
-      const next = pendingRef.current;
-      pendingRef.current = null;
-      if (next.serialized === savedRef.current) continue;
-      const result = await supabase.rpc("save_platform_state", { expected_revision: revisionRef.current, next_data: next.snapshot });
-      if (result.error) {
-        const conflict = result.error.message.includes("revision_conflict");
-        if (conflict) {
-          const state = await supabase.from("platform_state").select("revision,data").eq("id", 1).single();
-          if (!state.error) {
-            try {
-              const remote = readPlatformSnapshot(state.data.data, initialPlatformSnapshot);
-              const local = latestPending()?.snapshot ?? next.snapshot;
-              const merged = mergeConcurrentSnapshots(baseRef.current, local, remote, "local");
-              revisionRef.current = Number(state.data.revision);
-              baseRef.current = remote;
-              savedRef.current = JSON.stringify(remote);
-              rebaseRef.current = { before: local, merged: merged.snapshot };
-              pendingRef.current = { snapshot: merged.snapshot, serialized: JSON.stringify(merged.snapshot) };
-              setSnapshot(merged.snapshot);
-              setWorkspaceEpoch((value) => value + 1);
-              continue;
-            } catch { /* Keep the local copy and offer a retry below. */ }
+    const run = async () => {
+      while (pendingRef.current) {
+        const next = pendingRef.current;
+        pendingRef.current = null;
+        if (next.serialized === savedRef.current) continue;
+        const result = await db.rpc("save_platform_state", { expected_revision: revisionRef.current, next_data: next.snapshot });
+        if (result.error) {
+          const conflict = result.error.message.includes("revision_conflict");
+          if (conflict) {
+            const state = await db.from("platform_state").select("revision,data").eq("id", 1).single();
+            if (!state.error) {
+              try {
+                const remote = readPlatformSnapshot(state.data.data, initialPlatformSnapshot);
+                const local = latestPending()?.snapshot ?? next.snapshot;
+                const merged = mergeConcurrentSnapshots(baseRef.current, local, remote, "local");
+                revisionRef.current = Number(state.data.revision);
+                baseRef.current = remote;
+                savedRef.current = JSON.stringify(remote);
+                rebaseRef.current = { before: local, merged: merged.snapshot };
+                pendingRef.current = { snapshot: merged.snapshot, serialized: JSON.stringify(merged.snapshot) };
+                setSnapshot(merged.snapshot);
+                setWorkspaceEpoch((value) => value + 1);
+                continue;
+              } catch { /* Keep the local copy and offer a retry below. */ }
+            }
           }
+          pendingRef.current = pendingRef.current ?? next;
+          stoppedRef.current = true;
+          setSaveError("No se pudo guardar en Supabase. Tus cambios siguen aquí; vuelve a intentarlo.");
+          break;
         }
-        pendingRef.current = pendingRef.current ?? next;
-        stoppedRef.current = true;
-        setSaveError("No se pudo guardar en Supabase. Tus cambios siguen aquí; vuelve a intentarlo.");
-        break;
+        revisionRef.current = Number(result.data);
+        savedRef.current = next.serialized;
+        baseRef.current = next.snapshot;
+        setSaveError("");
       }
-      revisionRef.current = Number(result.data);
-      savedRef.current = next.serialized;
-      baseRef.current = next.snapshot;
-      setSaveError("");
-    }
-    busyRef.current = false;
+    };
+    flushRef.current = run().finally(() => {
+      busyRef.current = false;
+      flushRef.current = null;
+    });
+    return flushRef.current;
   }, []);
 
   const save = useCallback((data: PlatformSnapshot) => {
@@ -170,6 +181,39 @@ export function CloudPlatformGate() {
     void flush();
   }, [flush]);
 
+  const driveHeaders = async () => {
+    const session = await supabase?.auth.getSession();
+    const token = session?.data.session?.access_token;
+    if (!token) throw new Error("Inicia sesión para acceder a los documentos del expediente.");
+    return { Authorization: `Bearer ${token}` };
+  };
+
+  const uploadCaseDocument = async (caseId: string, file: File, category: string): Promise<CaseDocumentCommit> => {
+    await flush();
+    if (stoppedRef.current) throw new Error("Guarda los cambios pendientes de la plataforma antes de adjuntar archivos.");
+    const commit = await uploadCaseDocumentToDrive(await driveHeaders(), caseId, file, category);
+    if (!busyRef.current && !pendingRef.current && revisionRef.current === commit.previousRevision) {
+      baseRef.current = applyDriveDocumentCommit(baseRef.current, commit);
+      savedRef.current = JSON.stringify(baseRef.current);
+      revisionRef.current = commit.revision;
+    }
+    return commit;
+  };
+
+  const downloadCaseDocument = async (document: DocumentRecord) => {
+    const result = await fetch(`/api/plataforma/documentos?documento=${encodeURIComponent(document.id)}`, { headers: await driveHeaders(), cache: "no-store" });
+    if (!result.ok) {
+      const payload = await result.json().catch(() => null);
+      throw new Error(payload?.error || "No se pudo descargar el archivo.");
+    }
+    const link = window.document.createElement("a");
+    const url = URL.createObjectURL(await result.blob());
+    link.href = url;
+    link.download = document.name;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   useEffect(() => {
     if (phase !== "ready" || !supabase) return;
     const timer = window.setInterval(async () => {
@@ -186,7 +230,7 @@ export function CloudPlatformGate() {
   if (!supabase) return <div className="flex min-h-[100dvh] items-center justify-center bg-[#10263C] px-4"><div className="w-full max-w-md rounded-2xl bg-white p-8 text-sm"><Image src="/brand/icono_fondoclaro.PNG" alt="Barrios Valencia Abogados" width={260} height={96} className="h-auto w-[210px]" /><h1 className="mt-8 text-lg font-semibold text-[#10263C]">Plataforma pendiente de configuración</h1><p className="mt-2 text-slate-600">Configura la conexión de datos antes de usar la plataforma.</p></div></div>;
   if (phase === "ready" && member && snapshot) return <>
     {saveError && <div role="alert" className="fixed right-3 top-3 z-[100] max-w-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 shadow-lg"><p>{saveError}</p>{pendingRef.current && <div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={() => { stoppedRef.current = false; void flush(); }} className="border border-amber-500 px-2 py-1">Reintentar</button><button type="button" onClick={() => downloadSnapshot(pendingRef.current?.snapshot ?? snapshot)} className="border border-amber-500 px-2 py-1">Descargar copia</button></div>}</div>}
-    <PlatformWorkspace key={`${member.userId}-${workspaceEpoch}`} cloudSnapshot={snapshot} onCloudSave={save} signedInUser={member.name} onSignOut={signOut} />
+    <PlatformWorkspace key={`${member.userId}-${workspaceEpoch}`} cloudSnapshot={snapshot} onCloudSave={save} signedInUser={member.name} onSignOut={signOut} onDriveUpload={uploadCaseDocument} onDriveDownload={downloadCaseDocument} />
   </>;
   return (
     <div className="flex min-h-[100dvh] items-center justify-center bg-[#10263C] px-4 py-8 sm:px-6">

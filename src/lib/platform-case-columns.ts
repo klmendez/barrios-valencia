@@ -1,12 +1,16 @@
 export const baseCaseColumnIds = [
-  "client", "nationalId", "phone", "email", "relativeName", "relativePhone", "relativeRelationship",
-  "counterparty", "type", "owners", "status", "alert", "dueDate", "fees", "paid",
+  "client", "latestAnnotation", "nationalId", "phone", "relativePhone", "email", "relativeName", "relativeRelationship",
+  "counterparty", "type", "owners", "status", "filings", "clientCity", "filingCity", "alert", "dueDate", "fees", "paid",
 ] as const;
 
 export function resolveCaseColumnOrder(savedOrder: string[], customIds: string[]) {
   const known = [...baseCaseColumnIds, ...customIds];
   const knownIds = new Set<string>(known);
-  return [...new Set([...savedOrder.filter((id) => knownIds.has(id)), ...known])];
+  const ordered = savedOrder.filter((id) => knownIds.has(id));
+  if (!ordered.includes("latestAnnotation") && ordered.includes("client")) {
+    ordered.splice(ordered.indexOf("client") + 1, 0, "latestAnnotation");
+  }
+  return [...new Set([...ordered, ...known])];
 }
 
 export function moveCaseColumn(order: string[], sourceId: string, targetId: string) {

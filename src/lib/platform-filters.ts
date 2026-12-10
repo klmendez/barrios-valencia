@@ -1,14 +1,22 @@
+import { counterpartyLabel } from "./case-counterparties.mjs";
+import type { CounterpartyValue } from "./platform-types";
+
 export type SearchableCase = {
   id: string;
   client: string;
+  clientCity?: string;
+  filingCity?: string;
+  filings?: { number: string }[];
   nationalId?: string;
   phone?: string;
+  additionalPhones?: string[];
   email?: string;
   relativeName?: string;
   relativePhone?: string;
   relativeRelationship?: string;
-  counterparty: string;
+  counterparty: CounterpartyValue;
   type: string;
+  caseSubject?: string;
   status: string;
   customValues?: Record<string, string>;
   owners: string[];
@@ -21,10 +29,32 @@ export type SearchableCase = {
 
 export type DatedPayment = { caseId: string; date: string };
 
+export function latestAnnotationDate(annotations: readonly { date: string }[] | undefined, through: string) {
+  return (annotations ?? []).reduce((latest, { date }) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date <= latest || date > through) return latest;
+    const parsed = new Date(`${date}T00:00:00Z`);
+    return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date ? date : latest;
+  }, "");
+}
+
+export function sortCasesByLatestAnnotation<T extends { id: string }>(cases: readonly T[], dates: ReadonlyMap<string, string>, order: "recent" | "oldest" = "recent") {
+  return [...cases].sort((a, b) => {
+    const first = dates.get(a.id) || "";
+    const second = dates.get(b.id) || "";
+    if (first === second) return 0;
+    if (!first) return 1;
+    if (!second) return -1;
+    return order === "recent" ? second.localeCompare(first) : first.localeCompare(second);
+  });
+}
+
 export function caseMatchesQuery(item: SearchableCase, query: string) {
-  const term = query.trim().toLocaleLowerCase();
+  const fold = (value: string) => value.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLocaleLowerCase("es");
+  const term = fold(query.trim());
   if (!term) return true;
-  return `${item.id} ${item.client} ${item.nationalId ?? ""} ${item.phone ?? ""} ${item.email ?? ""} ${item.relativeName ?? ""} ${item.relativePhone ?? ""} ${item.relativeRelationship ?? ""} ${item.counterparty} ${item.type} ${item.status} ${Object.values(item.customValues ?? {}).join(" ")} ${item.owners.join(" ")} ${item.alert} ${item.alertDate} ${item.dueDate}`.toLocaleLowerCase().includes(term);
+  const digitQuery = term.replace(/\D/g, "");
+  if (/^[\d\s.-]+$/.test(term) && digitQuery.length >= 7 && item.filings?.some((entry) => entry.number.replace(/\D/g, "").includes(digitQuery))) return true;
+  return fold(`${item.id} ${item.client} ${item.clientCity ?? ""} ${item.filingCity ?? ""} ${item.filings?.map((entry) => entry.number).join(" ") ?? ""} ${item.nationalId ?? ""} ${item.phone ?? ""} ${item.additionalPhones?.join(" ") ?? ""} ${item.email ?? ""} ${item.relativeName ?? ""} ${item.relativePhone ?? ""} ${item.relativeRelationship ?? ""} ${counterpartyLabel(item.counterparty)} ${item.type} ${item.caseSubject ?? ""} ${item.status} ${Object.values(item.customValues ?? {}).join(" ")} ${item.owners.join(" ")} ${item.alert} ${item.alertDate} ${item.dueDate}`).includes(term);
 }
 
 export function caseMatchesOwner(item: SearchableCase, ownerPrefix: string) {

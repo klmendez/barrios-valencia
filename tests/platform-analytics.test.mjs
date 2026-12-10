@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { amountValue, summarizeCaseFinance } from "../src/lib/platform-analytics.ts";
+import { amountValue, outstandingFeeBalance, summarizeCaseFinance } from "../src/lib/platform-analytics.ts";
 
 test("groups agreed fees and collected payments by case type", () => {
   const cases = [
@@ -23,4 +23,15 @@ test("a newly created case appears in its type even before fees or payments", ()
   assert.equal(summary[0].paid, 0);
   assert.equal(summary[0].paymentCount, 0);
   assert.equal(amountValue("$1.250.000"), 1_250_000);
+});
+
+test("an abono without agreed fees adds to revenue without reducing another case's balance", () => {
+  const cases = [
+    { id: "BV-1", type: "Pensión", counterparty: "Colpensiones", fees: "", paid: "600000" },
+    { id: "BV-2", type: "Pensión", counterparty: "Colpensiones", fees: "1000000", paid: "100000" },
+  ];
+  assert.equal(outstandingFeeBalance("", "600000"), null);
+  assert.equal(outstandingFeeBalance("0", ""), 0);
+  assert.equal(summarizeCaseFinance(cases, [], "type")[0].paid, 700000);
+  assert.equal(summarizeCaseFinance(cases, [], "type")[0].balance, 900000);
 });

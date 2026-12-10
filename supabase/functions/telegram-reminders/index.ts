@@ -55,7 +55,8 @@ async function database(path: string, init: RequestInit = {}) {
     },
   });
   if (!response.ok) throw new Error(`Supabase ${response.status}: ${await response.text()}`);
-  return response.status === 204 ? null : response.json();
+  const body = await response.text();
+  return body ? JSON.parse(body) : null;
 }
 
 function dayOffset(date: string, days: number): string {

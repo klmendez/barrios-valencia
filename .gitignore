@@ -14,6 +14,12 @@ client_secret*.json
 
 # testing
 /coverage
+/.local-data/
+/outputs/depuracion-expedientes/
+/ESTADO DE CLIENTES 2025.xlsx
+/~$*.xlsx
+/supabase/.temp/
+/scripts/__pycache__/
 
 # next.js
 /.next/

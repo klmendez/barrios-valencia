@@ -4,18 +4,45 @@ import Link from "next/link";
 import Image from "next/image";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
-import { amountValue, summarizeCaseFinance } from "@/lib/platform-analytics";
-import { caseHasEventOnDate, caseMatchesOwner, caseMatchesQuery } from "@/lib/platform-filters";
+import { amountValue, formatCaseAmount, formatCOP, hasDocumentedOpenStatus, outstandingFeeBalance, summarizeCaseFinance } from "@/lib/platform-analytics";
+import { answerAssistantAgenda, answerAssistantCase, answerAssistantStatistics, caseQuestionTopic, findAssistantCases, hasCaseReference, type AssistantCaseTopic, type AssistantData } from "@/lib/assistant-case-data";
+import { assistantDateLabel, assistantToday } from "@/lib/assistant-dates";
+import { assistantEntryRequest, entryLabels, entryUsesSelectedCase, type AssistantEntryDraft, type AssistantEntryRequest } from "@/lib/assistant-entries";
+import { caseIntakeMessage, intakeCounterparties, intakeDuplicate, invalidOrMissingCaseFields, looksLikeCaseIntake, patchCaseIntake, readCaseIntake, type IntakeDraft } from "@/lib/assistant-intake";
+import { addDriveDocument, addDriveDocumentToCase, googleDriveFolderId, type CaseDocumentCommit } from "@/lib/platform-drive-documents";
+import { caseHasEventOnDate, caseMatchesOwner, caseMatchesQuery, latestAnnotationDate, sortCasesByLatestAnnotation } from "@/lib/platform-filters";
 import { type CalendarAlertRecord, type CaseAnnotation, type CaseHistoryEntry, type CaseRecord, type CustomCaseField, type DeletedCaseRecord, type DocumentRecord, type PaymentRecord, type PlatformSnapshot, type TaskRecord } from "@/lib/platform-types";
 import { moveCaseColumn, resolveCaseColumnOrder } from "@/lib/platform-case-columns";
 import { archiveDeletedCase, caseActivity } from "@/lib/platform-case-deletion";
 import { initialCounterparties, initialDocumentCategories, initialPlatformSnapshot, initialProcessTypes, initialStatusColors, initialStatuses } from "@/lib/platform-defaults";
 import { readPlatformSnapshot } from "@/lib/platform-storage";
+import { resolveCaseType, unspecifiedCaseType } from "@/lib/case-type-catalog";
+import { normalizeClientEmail, normalizeClientNationalId } from "@/lib/client-contact";
+import { assignmentDeadline, displayPlatformPerson, juanAssignment, juanOwner } from "@/lib/platform-assigned-tasks";
+import { caseFollowUps, isScheduledFollowUp } from "@/lib/platform-follow-up";
+import { caseCounterparties, counterpartyKey, counterpartyLabel } from "@/lib/case-counterparties.mjs";
+import { CounterpartyPicker } from "./CounterpartyPicker";
+import { caseStages as registerStages, primaryCaseStage } from "@/lib/case-presentation";
+import { filingNumbers, normalizeCaseCity } from "@/lib/case-filing.mjs";
+import { groupCasesByClient } from "@/lib/platform-client-groups";
+import { CasePriorityButton } from "./CasePriorityButton";
+import { CaseDetailPanel, type CaseDetailTab } from "./CaseDetailPanel";
+import { CaseProperties } from "./CaseProperties";
+import { CaseDocuments } from "./CaseDocuments";
+import { CaseContactDetails } from "./CaseContactDetails";
+import { CaseFacts, CaseFormActions, CaseSection, caseField, caseLabel, casePrimaryButton, caseSecondaryButton } from "./CaseSection";
+import { SessionAvatar, SidebarAssistant, type AssistantMessage } from "./SidebarAssistant";
+import { AssistantEntryForm, type AssistantEntryValues } from "./AssistantEntryForm";
+import { AssistantCaseForm } from "./AssistantCaseForm";
+import { CaseDriveUpload } from "./CaseDriveUpload";
+import { HistoryLaborPassword } from "./HistoryLaborPassword";
+import { PageControls } from "./PageControls";
+import { visibleCaseText } from "@/lib/case-text";
 import { ConfigurationPanel } from "./ConfigurationPanel";
 import { CaseListTable } from "./CaseListTable";
-import { CustomCaseInput } from "./CustomCaseInput";
 import { DistributionPie } from "./DistributionPie";
-import { type CaseDraft, type CaseUpdateField, explanationForCaseDraft, extractCaseDraft, fieldQuestions, isBulkCaseRequest, isClarificationRequest, isCreateCaseRequest, isFullPaymentMessage, isUpdateCaseRequest, nextMissingCaseField, normalizeAssistantText, parseCaseUpdate, questionForCaseDraft } from "@/lib/guided-assistant";
+import { AdditionalPhones } from "./AdditionalPhones";
+import { type CaseUpdateField, explanationForCaseDraft, isBulkCaseRequest, isClarificationRequest, isCreateCaseRequest, isFullPaymentMessage, isUpdateCaseRequest, normalizeAssistantText, parseCaseUpdate } from "@/lib/guided-assistant";
 
 type SectionId =
   | "inicio"
@@ -30,14 +57,16 @@ type SectionId =
   | "configuracion";
 
 type AssistantUpdateDraft = { caseId?: string; field?: CaseUpdateField; value?: string; paymentIntent?: boolean };
-const assistantUpdateLabels: Record<CaseUpdateField, string> = { status: "Estado", owner: "Responsable", phone: "Celular", email: "Correo", counterparty: "Contraparte", type: "Tipo de proceso", note: "Nota" };
+const assistantUpdateLabels: Record<CaseUpdateField, string> = { status: "Estado", owner: "Responsable", phone: "Celular", email: "Correo", counterparty: "Contrapartes", type: "Tipo de proceso", note: "Nota", clientCity: "Ciudad del cliente", filingCity: "Ciudad del trámite", filings: "Radicación" };
 
 const commonTaskTitles = ["Presentar demanda", "Preparar demanda", "Revisar expediente", "Solicitar documentos", "Radicar recurso", "Verificar respuesta", "Preparar audiencia", "Contactar al cliente"];
 const seededDemoCaseIds = new Set(["BV-001", "BV-002", "BV-003", "BV-004", "BV-005"]);
-const formatCOP = (value: number) => new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 }).format(value);
+const showPaymentBalance = (balance: number | null) => balance === null ? "Por definir" : formatCOP(balance);
 const localDateKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const displayDate = (date: string) => date.split("-").reverse().join("/");
+const pageSize = 25;
 
-const iconPaths: Record<SectionId | "menu" | "close" | "chevron" | "chat", string> = {
+const iconPaths: Record<SectionId | "menu" | "close" | "chevron", string> = {
   inicio: "M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3V10.5Z",
   clientes: "M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M9.5 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75",
   casos: "M10 6h4l2 2h5v13H3V6h7ZM3 11h18",
@@ -49,7 +78,6 @@ const iconPaths: Record<SectionId | "menu" | "close" | "chevron" | "chat", strin
   actividad: "M22 12h-4l-3 7-6-14-3 7H2",
   configuracion: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.65 1.65 0 0 0 15 19.4a1.65 1.65 0 0 0-1 .6 1.65 1.65 0 0 0-.33 1.82V22a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 8.6 20a1.65 1.65 0 0 0-1.82-.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-.6-1 1.65 1.65 0 0 0-1.82-.33H2a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4 8.6a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 8.6 4a1.65 1.65 0 0 0 1-.6 1.65 1.65 0 0 0 .33-1.82V2a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15.4 4a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20 8.6a1.65 1.65 0 0 0 .6 1 1.65 1.65 0 0 0 1.82.33H22a2 2 0 1 1 0 4h-.09A1.65 1.65 0 0 0 20 15.4Z",
   menu: "M4 6h16M4 12h16M4 18h16",
-  chat: "M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z",
   close: "M18 6 6 18M6 6l12 12",
   chevron: "M9 18l6-6-6-6",
 };
@@ -64,14 +92,15 @@ function Icon({ name, className }: { name: keyof typeof iconPaths; className?: s
 
 const menuItems: { id: SectionId; label: string }[] = [
   { id: "inicio", label: "Inicio" },
+  { id: "clientes", label: "Clientes" },
   { id: "casos", label: "Casos" },
   { id: "tareas", label: "Tareas" },
   { id: "calendario", label: "Calendario" },
   { id: "documentos", label: "Documentos" },
   { id: "pagos", label: "Pagos" },
-  { id: "estadisticas", label: "Estadisticas" },
+  { id: "estadisticas", label: "Estadísticas" },
   { id: "actividad", label: "Actividad" },
-  { id: "configuracion", label: "Configuracion" },
+  { id: "configuracion", label: "Configuración" },
 ];
 
 const copy: Record<SectionId, { eyebrow: string; title: string; description: string; action: string }> = {
@@ -82,18 +111,29 @@ const copy: Record<SectionId, { eyebrow: string; title: string; description: str
   calendario: { eyebrow: "Agenda juridica", title: "Calendario", description: "Audiencias, vencimientos, llamadas y revisiones programadas.", action: "Nuevo evento" },
   documentos: { eyebrow: "Drive y expediente", title: "Documentos", description: "Carpetas, archivos individuales, categorias y usuario que agrego cada documento.", action: "Agregar enlace" },
   pagos: { eyebrow: "Honorarios", title: "Pagos", description: "Honorarios pactados, abonos registrados, saldos y casos pendientes de pago.", action: "Registrar pago" },
-  estadisticas: { eyebrow: "Indicadores", title: "Estadisticas", description: "Casos, honorarios y recaudo por tipo, contraparte, estado y responsable.", action: "Exportar informe" },
+  estadisticas: { eyebrow: "Indicadores", title: "Estadísticas", description: "Casos, honorarios y recaudo por tipo, contraparte, estado y responsable.", action: "Exportar informe" },
   actividad: { eyebrow: "Auditoria", title: "Actividad", description: "Historial ineditable de cambios con usuario, fecha, accion y valores modificados.", action: "Filtrar historial" },
-  configuracion: { eyebrow: "Administracion", title: "Configuracion", description: "Catálogos de expedientes y documentos, colores de estado y usuario activo.", action: "Crear categoria" },
+  configuracion: { eyebrow: "Administracion", title: "Configuración", description: "Catálogos de expedientes y documentos, colores de estado y usuario activo.", action: "Crear categoria" },
 };
 
-export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, onSignOut }: { cloudSnapshot?: PlatformSnapshot; onCloudSave?: (snapshot: PlatformSnapshot) => void; signedInUser?: string; onSignOut?: () => void }) {
+export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, onSignOut, onDriveUpload, onDriveDownload }: {
+  cloudSnapshot?: PlatformSnapshot;
+  onCloudSave?: (snapshot: PlatformSnapshot) => void;
+  signedInUser?: string;
+  onSignOut?: () => void;
+  onDriveUpload?: (caseId: string, file: File, category: string) => Promise<CaseDocumentCommit>;
+  onDriveDownload?: (document: DocumentRecord) => Promise<void>;
+}) {
   const [activeSection, setActiveSection] = useState<SectionId>("casos");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("Todos");
   const [caseStatusFilter, setCaseStatusFilter] = useState("");
+  const [caseTypeFilter, setCaseTypeFilter] = useState("");
+  const [listPage, setListPage] = useState({ key: "", index: 0 });
+  const [caseFormError, setCaseFormError] = useState("");
+  const [annotationOrder, setAnnotationOrder] = useState<"recent" | "oldest">("recent");
   const [homeDrilldownScope, setHomeDrilldownScope] = useState<string | null>(null);
   const [caseRecords, setCaseRecords] = useState<CaseRecord[]>(cloudSnapshot?.cases ?? []);
   const [caseFields, setCaseFields] = useState<CustomCaseField[]>(cloudSnapshot?.caseFields ?? []);
@@ -106,7 +146,6 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
   const [alerts, setAlerts] = useState<CalendarAlertRecord[]>(cloudSnapshot?.alerts ?? []);
   const [payments, setPayments] = useState<PaymentRecord[]>(cloudSnapshot?.payments ?? []);
   const [documents, setDocuments] = useState<DocumentRecord[]>(cloudSnapshot?.documents ?? []);
-  const [documentForm, setDocumentForm] = useState({ name: "", category: "Historia laboral", url: "" });
   const [counterparties, setCounterparties] = useState(cloudSnapshot?.counterparties ?? initialCounterparties);
   const [documentCategories, setDocumentCategories] = useState(cloudSnapshot?.documentCategories ?? initialDocumentCategories);
   const [paymentOpen, setPaymentOpen] = useState(false);
@@ -118,32 +157,35 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
   const deepLinkHandledRef = useRef(false);
   const [deleteCaseId, setDeleteCaseId] = useState<string | null>(null);
-  const [caseTab, setCaseTab] = useState("Propiedades");
+  const [caseTab, setCaseTab] = useState<CaseDetailTab>("Propiedades");
+  const [deadlineEditorCase, setDeadlineEditorCase] = useState<string | null>(null);
   const [caseView, setCaseView] = useState("Lista");
+  const [stageTab, setStageTab] = useState("Todas");
   const [showNewCase, setShowNewCase] = useState(false);
   const [showNewTask, setShowNewTask] = useState(false);
   const [showCalendarAlert, setShowCalendarAlert] = useState(false);
   const [calendarAlertDraft, setCalendarAlertDraft] = useState({ caseId: "", title: "", owner: "", time: "", url: "" });
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantQuery, setAssistantQuery] = useState("");
-  const [assistantCaseDraft, setAssistantCaseDraft] = useState<CaseDraft | null>(null);
+  const [assistantCaseDraft, setAssistantCaseDraft] = useState<IntakeDraft | null>(null);
   const [assistantUpdateDraft, setAssistantUpdateDraft] = useState<AssistantUpdateDraft | null>(null);
   const [assistantPaymentDraft, setAssistantPaymentDraft] = useState<{ caseId: string; date: string } | null>(null);
-  const [assistantMessages, setAssistantMessages] = useState<{ role: "user" | "assistant"; text: string; caseIds?: string[]; action?: "task" | "deadlines" | "select-update" }[]>([]);
+  const [assistantEntryDraft, setAssistantEntryDraft] = useState<AssistantEntryDraft | null>(null);
+  const [assistantCaseContext, setAssistantCaseContext] = useState<string | null>(null);
+  const [assistantLookupTopic, setAssistantLookupTopic] = useState<AssistantCaseTopic | null>(null);
+  const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
   const fixedCaseScrollRef = useRef<HTMLDivElement>(null);
-  const assistantEndRef = useRef<HTMLFormElement>(null);
+  const assistantLauncher = useRef<HTMLButtonElement>(null);
   const [caseTableWidth, setCaseTableWidth] = useState(1450);
-  const [newNote, setNewNote] = useState("");
-  const [newNoteDate, setNewNoteDate] = useState(localDateKey(new Date()));
-  const [newNoteReminderDate, setNewNoteReminderDate] = useState("");
-  const [newNoteReference, setNewNoteReference] = useState("");
-  const [driveInput, setDriveInput] = useState("");
   const [addStatusOpen, setAddStatusOpen] = useState(false);
   const [statusDraft, setStatusDraft] = useState("");
   const [statusDraftColor, setStatusDraftColor] = useState("#dbeafe");
-  const [activeUser, setActiveUser] = useState(signedInUser ?? "Luis Hernando Barrios");
+  const [localUser, setLocalUser] = useState("Luis Hernando Barrios");
+  const activeUser = signedInUser ?? localUser;
+  const sessionName = displayPlatformPerson(activeUser);
   const [processTypeDraft, setProcessTypeDraft] = useState("");
-  const [newCase, setNewCase] = useState({ client: "", nationalId: "", phone: "", email: "", relativeName: "", relativePhone: "", relativeRelationship: "", counterparty: "Colpensiones", type: "Indemnizacion sustitutiva", status: "Prospecto", owner: "Juan Valencia" });
+  const [newCaseSubject, setNewCaseSubject] = useState("");
+  const [newCase, setNewCase] = useState({ client: "", clientCity: "", filingCity: "", filingNumber: "", stage: "Expediente", nationalId: "", phone: "", email: "", relativeName: "", relativePhone: "", relativeRelationship: "", counterparty: [] as string[], type: initialProcessTypes[0], status: "Prospecto", owner: "Juan Valencia" });
   const [newCaseCustomValues, setNewCaseCustomValues] = useState<Record<string, string>>({});
   const [newTask, setNewTask] = useState({ title: "", caseId: "", owner: "Juan Valencia", priority: "Media" as TaskRecord["priority"], dueDate: "", dueTime: "" });
 
@@ -211,56 +253,111 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
   const resolvedCaseColumnOrder = resolveCaseColumnOrder(caseColumnOrder, caseFields.map((field) => field.id));
   const assistantUpdateCase = caseRecords.find((item) => item.id === assistantUpdateDraft?.caseId) ?? null;
   const assistantPaymentCase = caseRecords.find((item) => item.id === assistantPaymentDraft?.caseId) ?? null;
+  const assistantEntryCase = caseRecords.find((item) => item.id === assistantEntryDraft?.caseId);
+  const assistantCurrentCase = caseRecords.find((item) => item.id === assistantCaseContext);
+  const assistantIntakeDuplicate = assistantCaseDraft ? intakeDuplicate(assistantCaseDraft, caseRecords) : undefined;
   const assistantPaymentBalance = assistantPaymentCase ? Math.max(0, amountValue(assistantPaymentCase.fees) - amountValue(assistantPaymentCase.paid)) : 0;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const daysUntil = (date: string) => date ? Math.ceil((new Date(`${date}T00:00:00`).getTime() - today.getTime()) / 86400000) : null;
-  const isDueSoon = (item: CaseRecord) => {
-    const days = daysUntil(item.dueDate);
-    return days !== null && days >= 0 && days <= 7;
-  };
-  const isAlertDueSoon = (item: CaseRecord) => {
-    const alertDays = daysUntil(item.alertDate);
-    const annotationDays = (item.annotations ?? []).map((annotation) => daysUntil(annotation.reminderDate ?? "")).filter((value): value is number => value !== null);
-    return (alertDays !== null && alertDays >= 0 && alertDays <= 7) || annotationDays.some((days) => days >= 0 && days <= 7);
-  };
-  const todayKey = localDateKey(today);
-  const hasReminderToday = (item: CaseRecord) => (item.annotations ?? []).some((annotation) => annotation.reminderDate === todayKey);
+  const todayKey = localDateKey(new Date());
+  const today = new Date(todayKey + "T00:00:00");
+  const followUps = caseFollowUps({ cases: caseRecords, tasks, alerts }, todayKey);
   const matchesOwner = (item: CaseRecord, value: string) => caseMatchesOwner(item, value);
   const matchesCaseQuery = (item: CaseRecord) => caseMatchesQuery(item, query);
-  const hasCaseEventToday = (item: CaseRecord) => caseHasEventOnDate(item, payments, todayKey);
+  const hasCaseEventToday = (item: CaseRecord) => caseHasEventOnDate(item, payments, todayKey) || (followUps.get(item.id) ?? []).some((reason) => reason.date === todayKey);
+  const matchesHomeOwner = (item: CaseRecord, owner: string) => matchesOwner(item, owner) || tasks.some((task) => task.caseId === item.id && !task.done && task.owner.startsWith(owner));
   const matchesOwnerFilter = (item: CaseRecord) => !["Juan", "Luis"].includes(filter) || matchesOwner(item, filter);
-  const scopedCases = caseRecords.filter((item) => matchesCaseQuery(item) && matchesOwnerFilter(item) && (filter !== "Hoy" || hasCaseEventToday(item)));
+  const scopedCases = caseRecords.filter((item) => matchesCaseQuery(item) && (matchesOwnerFilter(item) || activeSection === "inicio" && matchesHomeOwner(item, filter)) && (filter !== "Hoy" || hasCaseEventToday(item)));
+  const homeMatches = (item: CaseRecord, selection: string) => {
+    const reasons = followUps.get(item.id) ?? [];
+    if (selection === "Inicio: atención") return reasons.length > 0;
+    if (selection === "Inicio: vencimiento") return reasons.some(isScheduledFollowUp);
+    if (selection === "Inicio: respuesta") return item.status === "Esperando respuesta";
+    return selection === "Inicio: recordatorio" && reasons.some((reason) => reason.kind === "recordatorio" && reason.date === todayKey);
+  };
   const homeMetrics = [
-    { label: "Requieren atención", filter: "Inicio: atención", count: scopedCases.filter((item) => item.status !== "Cerrado" && (item.alert !== "Sin alerta" || !item.owners.length)).length },
-    { label: "Plazos / alertas próximos", filter: "Inicio: vencimiento", count: scopedCases.filter((item) => item.status !== "Cerrado" && (isDueSoon(item) || isAlertDueSoon(item))).length },
-    { label: "Esperando respuesta", filter: "Inicio: respuesta", count: scopedCases.filter((item) => item.status.toLocaleLowerCase().includes("esperando respuesta")).length },
-    { label: "Recordatorios de hoy", filter: "Inicio: recordatorio", count: scopedCases.filter(hasReminderToday).length },
-  ];
-  const displayHomeCases = caseRecords.filter((item) => item.status !== "Cerrado" && (item.alert !== "Sin alerta" || isDueSoon(item) || isAlertDueSoon(item) || !item.owners.length || hasReminderToday(item))).filter((item) => matchesCaseQuery(item) && (filter === "Todos" || matchesOwner(item, filter) || (filter === "Hoy" && hasCaseEventToday(item)))).slice(0, 8);
-  const visibleCases = caseRecords.filter((item) => {
+    { label: "Casos con pendientes", filter: "Inicio: atención" },
+    { label: "Plazos y alertas hasta 7 días", filter: "Inicio: vencimiento" },
+    { label: "Esperando respuesta", filter: "Inicio: respuesta" },
+    { label: "Recordatorios de hoy", filter: "Inicio: recordatorio" },
+  ].map((metric) => ({ ...metric, count: scopedCases.filter((item) => homeMatches(item, metric.filter)).length }));
+  const displayHomeCases = scopedCases.filter((item) => followUps.has(item.id))
+    .sort((a, b) => (followUps.get(a.id)?.[0]?.date || "9999").localeCompare(followUps.get(b.id)?.[0]?.date || "9999"));
+  const annotationDates = new Map(caseRecords.map((item) => [item.id, latestAnnotationDate(item.annotations, todayKey)]));
+  const clientGroups = groupCasesByClient(caseRecords, annotationDates);
+  const assistantData: AssistantData = {
+    cases: caseRecords, tasks, alerts, payments, documents, today: assistantToday(), user: activeUser,
+    clientKey: (caseId) => clientGroups.get(caseId)?.primary.id ?? caseId,
+  };
+  const selectedClientGroup = selectedCase ? clientGroups.get(selectedCase.id) : undefined;
+  const filteredCases = caseRecords.filter((item) => {
+    if (stageTab !== "Todas" && primaryCaseStage(clientGroups.get(item.id)?.primary ?? item) !== stageTab) return false;
     const matchesView = ["Lista", "Tablero", "Estadisticas"].includes(caseView) || (caseView === "Prospectos" && item.status === "Prospecto") || (caseView === "Cerrados" && item.status === "Cerrado") || (caseView === "Pagados" && amountValue(item.fees) > 0 && amountValue(item.paid) >= amountValue(item.fees));
-    const matchesFilter = filter === "Todos" || item.owners.some((owner) => owner.startsWith(filter)) || item.status.toLocaleLowerCase().includes(filter.toLocaleLowerCase()) || (filter === "Inicio: atención" && item.status !== "Cerrado" && (item.alert !== "Sin alerta" || !item.owners.length)) || (filter === "Inicio: vencimiento" && item.status !== "Cerrado" && isDueSoon(item)) || (filter === "Inicio: respuesta" && item.status.toLocaleLowerCase().includes("esperando respuesta")) || (filter === "Inicio: actividad" && item.status !== "Cerrado" && !item.history.length);
-    const reminderMatch = filter === "Inicio: recordatorio" && hasReminderToday(item);
-    const deadlineMatch = filter === "Inicio: vencimiento" && isAlertDueSoon(item);
-    const matchesHomeScope = !homeDrilldownScope || (homeDrilldownScope === "Hoy" ? hasCaseEventToday(item) : matchesOwner(item, homeDrilldownScope));
-    return matchesCaseQuery(item) && matchesView && matchesHomeScope && (matchesFilter || reminderMatch || deadlineMatch) && (!caseStatusFilter || item.status === caseStatusFilter);
+    const matchesFilter = filter === "Todos" || (filter.startsWith("Inicio:") ? homeMatches(item, filter) : matchesOwner(item, filter));
+    const missingField = filter === "Sin cédula" ? !item.nationalId : filter === "Sin contraparte" ? caseCounterparties(item.counterparty).length === 0 : matchesFilter;
+
+
+    const matchesHomeScope = !homeDrilldownScope || (homeDrilldownScope === "Hoy" ? hasCaseEventToday(item) : matchesHomeOwner(item, homeDrilldownScope));
+    return matchesCaseQuery(item) && matchesView && matchesHomeScope && missingField
+      && (!caseStatusFilter || item.status === caseStatusFilter)
+      && (caseView === "Estadisticas" || !caseTypeFilter || (item.type || unspecifiedCaseType) === caseTypeFilter);
   });
+  const matchingCases = sortCasesByLatestAnnotation(filteredCases, annotationDates, annotationOrder);
+  const onePerClient = new Map<string, CaseRecord>();
+  for (const item of matchingCases) {
+    const primary = clientGroups.get(item.id)?.primary ?? item;
+    if (!onePerClient.has(primary.id) || item.id === primary.id) onePerClient.set(primary.id, item);
+  }
+  const visibleCases = caseView === "Estadisticas" ? matchingCases : sortCasesByLatestAnnotation([...onePerClient.values()], annotationDates, annotationOrder)
+    .sort((a, b) => Number(Boolean(clientGroups.get(b.id)?.priority)) - Number(Boolean(clientGroups.get(a.id)?.priority)));
+  const recentCases = activeSection === "inicio"
+    ? sortCasesByLatestAnnotation(scopedCases.filter((item) => annotationDates.get(item.id)), annotationDates).slice(0, 5)
+    : [];
   const availableCaseStatuses = [...new Set([...statuses, ...caseRecords.map((item) => item.status)])].filter(Boolean);
-  const visibleCaseTypes = [...new Set(visibleCases.map((item) => item.type.trim() || "Sin tipo"))].map((type) => ({ type, count: visibleCases.filter((item) => (item.type.trim() || "Sin tipo") === type).length })).sort((a, b) => b.count - a.count || a.type.localeCompare(b.type, "es"));
-  const clients = scopedCases.filter((item) => filter !== "Activo" || item.status !== "Cerrado").filter((item, index, all) => all.findIndex((candidate) => (candidate.nationalId || candidate.client).toLocaleLowerCase() === (item.nationalId || item.client).toLocaleLowerCase()) === index);
-  const documentCases = caseRecords.filter((item) => (matchesCaseQuery(item) || documents.some((document) => document.caseId === item.id && `${document.name} ${document.category}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))) && matchesOwnerFilter(item) && (filter !== "Sin documentos" || !item.driveUrl && !documents.some((document) => document.caseId === item.id)));
-  const paymentCases = scopedCases.filter((item) => filter === "Pendientes" ? amountValue(item.fees) > amountValue(item.paid) : filter === "Pagados" ? amountValue(item.fees) > 0 && amountValue(item.paid) >= amountValue(item.fees) : filter === "Sin honorarios" ? amountValue(item.fees) === 0 : true);
+  const availableCaseTypes = [...new Set(caseRecords.map((item) => item.type || unspecifiedCaseType))].sort((a, b) => a.localeCompare(b, "es"));
+  const visibleCaseTypes = summarizeCaseFinance(visibleCases, [], "type")
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "es"));
+  const caseStages = new Map<string, number>();
+  for (const item of visibleCases) {
+    const stage = item.customValues?.local_tipo?.trim() || "Sin etapa documentada";
+    caseStages.set(stage, (caseStages.get(stage) ?? 0) + 1);
+  }
+  const clientDirectoryKeys = new Set<string>();
+  const clients = scopedCases.filter((item) => {
+    if (filter === "Activo" && !hasDocumentedOpenStatus(item.status) || filter === "Sin cédula" && item.nationalId) return false;
+    const key = clientGroups.get(item.id)?.primary.id ?? item.id;
+    if (clientDirectoryKeys.has(key)) return false;
+    clientDirectoryKeys.add(key);
+    return true;
+  });
+  const documentCases = caseRecords.filter((item) => {
+    const caseDocuments = documents.filter((document) => document.caseId === item.id);
+    const hasDocuments = Boolean(item.driveUrl || caseDocuments.length);
+    const matchesDocumentQuery = caseDocuments.some((document) => `${document.name} ${document.category}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+    return (matchesCaseQuery(item) || matchesDocumentQuery) && matchesOwnerFilter(item)
+      && (filter !== "Con documentos" || hasDocuments) && (filter !== "Sin documentos" || !hasDocuments);
+  });
+  const latestPaymentDates = new Map<string, string>();
+  for (const payment of payments) {
+    if (payment.date > (latestPaymentDates.get(payment.caseId) ?? "")) latestPaymentDates.set(payment.caseId, payment.date);
+  }
+  const paymentCases = scopedCases.filter((item) => {
+    const balance = outstandingFeeBalance(item.fees, item.paid);
+    if (filter === "Con abonos") return amountValue(item.paid) > 0;
+    if (filter === "Pendientes") return balance !== null && balance > 0;
+    if (filter === "Pagados") return amountValue(item.fees) > 0 && balance === 0;
+    if (filter === "Sin honorarios") return balance === null;
+    return true;
+  }).sort((a, b) => (latestPaymentDates.get(b.id) ?? "").localeCompare(latestPaymentDates.get(a.id) ?? ""));
+  const paymentBalances = paymentCases.map((item) => outstandingFeeBalance(item.fees, item.paid)).filter((balance) => balance !== null);
   const statisticsCases = scopedCases.filter((item) => filter !== "Hoy" || hasCaseEventToday(item));
   const statistics = (() => {
-    const open = statisticsCases.filter((item) => item.status !== "Cerrado");
+    const open = statisticsCases.filter((item) => hasDocumentedOpenStatus(item.status));
     const paid = statisticsCases.reduce((sum, item) => sum + amountValue(item.paid), 0);
     const fees = statisticsCases.reduce((sum, item) => sum + amountValue(item.fees), 0);
     const statusCounts = [...new Set([...statuses, ...statisticsCases.map((item) => item.status)])].map((status) => ({ status, count: statisticsCases.filter((item) => item.status === status).length, color: statusColors[status] ?? "#cbd5e1" })).filter((item) => item.count > 0);
     const typeFinance = summarizeCaseFinance(statisticsCases, payments, "type");
     const counterpartyFinance = summarizeCaseFinance(statisticsCases, payments, "counterparty");
     const owners = ["Juan Valencia", "Luis Hernando Barrios"].map((owner) => ({ owner, count: open.filter((item) => item.owners.includes(owner)).length }));
-    const finance = statisticsCases.filter((item) => amountValue(item.fees) > 0 || amountValue(item.paid) > 0).map((item) => ({ id: item.id, name: item.client, type: item.type, fees: amountValue(item.fees), paid: amountValue(item.paid) })).sort((a, b) => b.paid - a.paid);
+    const finance = statisticsCases.filter((item) => amountValue(item.fees) > 0 || amountValue(item.paid) > 0).map((item) => ({ id: item.id, name: item.client, type: item.type, fees: amountValue(item.fees), paid: amountValue(item.paid), balance: outstandingFeeBalance(item.fees, item.paid) })).sort((a, b) => b.paid - a.paid);
     const gradient = statusCounts.map((item, index) => {
       const start = statusCounts.slice(0, index).reduce((sum, previous) => sum + (statisticsCases.length ? previous.count / statisticsCases.length * 100 : 0), 0);
       const end = start + (statisticsCases.length ? item.count / statisticsCases.length * 100 : 0);
@@ -270,22 +367,116 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
   })();
   const visibleTasks = tasks.filter((task) => {
     const linkedCase = caseRecords.find((item) => item.id === task.caseId);
-    const matchesQuery = `${task.title} ${task.owner} ${linkedCase?.client ?? ""} ${linkedCase?.type ?? ""}`.toLocaleLowerCase().includes(query.toLocaleLowerCase());
+    const matchesQuery = `${task.title} ${displayPlatformPerson(task.owner)} ${linkedCase?.client ?? ""} ${linkedCase?.type ?? ""}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
     const matchesFilter = filter === "Todos" || task.owner.startsWith(filter) || (filter === "Hoy" && task.dueDate === todayKey);
     return matchesQuery && matchesFilter;
   });
   const taskTitleOptions = [...new Set([...commonTaskTitles, ...tasks.map((task) => task.title)].filter(Boolean))];
   const findAssistantUpdateCases = (message: string) => {
-    const normalized = normalizeAssistantText(message);
-    const exact = caseRecords.filter((item) => normalized.includes(normalizeAssistantText(item.id)) || normalized.includes(normalizeAssistantText(item.client)) || Boolean(item.nationalId && normalized.includes(normalizeAssistantText(item.nationalId))));
-    if (exact.length) return exact.slice(0, 6);
-    const withoutValues = [...statuses, ...processTypes, ...counterparties].reduce((value, option) => value.replace(normalizeAssistantText(option), " "), normalized);
-    const words = withoutValues.replace(/\b(actualizar|actualiza|acutalizar|acutaliza|actulizar|actuliza|editar|edita|modificar|modifica|cambiar|cambia|asignar|asigna|el|la|los|las|un|una|caso|casos|expediente|expedientes|de|del|para|quiero|necesito|estado|responsable|celular|telefono|correo|email|tipo|proceso|contraparte|entidad|nota|anotacion|juan|luis)\b/g, " ").split(/\s+/).filter((word) => word.length >= 3 && !/^\d+$/.test(word));
-    return words.length ? caseRecords.filter((item) => {
-      const haystack = normalizeAssistantText(`${item.id} ${item.client} ${item.nationalId ?? ""}`);
-      return words.every((word) => haystack.includes(word));
-    }).slice(0, 6) : [];
+    const direct = findAssistantCases(caseRecords, message);
+    if (direct.length) return direct.slice(0, 6);
+    const withoutValues = [...statuses, ...processTypes, ...counterparties].reduce((value, option) => value.replace(normalizeAssistantText(option), " "), normalizeAssistantText(message));
+    return findAssistantCases(caseRecords, withoutValues.replace(/\b(?:acutalizar|acutaliza|actulizar|actuliza|juan|luis)\b/g, " ")).slice(0, 6);
   };
+
+  const assistantReply = (text: string, extra?: Omit<AssistantMessage, "role" | "text">) =>
+    setAssistantMessages((current) => [...current, { role: "assistant", text, ...extra }]);
+
+  const showAssistantCase = (item: CaseRecord, topic: AssistantCaseTopic, question: string) => {
+    setAssistantCaseContext(item.id);
+    setAssistantLookupTopic(null);
+    assistantReply(answerAssistantCase(item, topic, assistantData, question), { caseIds: [item.id] });
+  };
+
+  const proposeAssistantEntry = (draft: AssistantEntryDraft, candidates: CaseRecord[]) => {
+    const item = candidates.length === 1 ? candidates[0] : undefined;
+    setAssistantEntryDraft({ ...draft, caseId: item?.id });
+    if (item) {
+      setAssistantCaseContext(item.id);
+      assistantReply(draft.kind === "document"
+        ? `Selecciona los archivos que quieres subir al expediente de ${item.client} · ${item.id}.`
+        : `Revisa la ${draft.kind === "note" ? "anotación" : draft.kind === "task" ? "tarea" : "información del recordatorio"} de ${item.client} antes de guardar.`);
+    } else {
+      const text = candidates.length ? `Encontré ${candidates.length} expedientes. Elige en cuál quieres guardar el registro.` : "¿De qué expediente? Escribe el nombre, el apellido, la cédula o el número BV.";
+      assistantReply(text, { caseIds: candidates.slice(0, 6).map((row) => row.id), caseAction: { kind: "entry", draftId: draft.id } });
+    }
+  };
+
+  const beginAssistantEntry = (request: AssistantEntryRequest, caseId?: string) => {
+    if (request.kind === "document" && !onDriveUpload) {
+      assistantReply("Inicia sesión en la plataforma para subir documentos a Drive.");
+      return;
+    }
+    const targetId = caseId ?? (entryUsesSelectedCase(request.lookup) ? assistantCaseContext : null);
+    const cases = targetId ? caseRecords.filter((item) => item.id === targetId) : findAssistantCases(caseRecords, request.lookup);
+    setAssistantCaseDraft(null);
+    setAssistantUpdateDraft(null);
+    setAssistantPaymentDraft(null);
+    setAssistantLookupTopic(null);
+    proposeAssistantEntry({ ...request, id: window.crypto.randomUUID() }, cases);
+  };
+
+  const assistantEntryShortcut = (kind: AssistantEntryDraft["kind"]) => {
+    beginAssistantEntry({ kind, lookup: entryLabels[kind], text: "", date: kind === "note" ? assistantData.today : "", time: "" });
+  };
+
+  const consultAssistant = (text: string) => {
+    const topic = caseQuestionTopic(text);
+    const normalized = normalizeAssistantText(text);
+    const cases = findAssistantCases(caseRecords, text);
+    const previous = caseRecords.find((item) => item.id === assistantCaseContext);
+    const explicit = hasCaseReference(text);
+    const team = /\b(?:tenemos|tienen|hemos|nuestros|equipo|mis casos|a mi cargo|ningun cliente)\b/.test(normalized);
+    const count = /\b(?:cuantos|cuantas|numero de|cantidad de|total de)\b/.test(normalized);
+    const caseCount = count && /\b(?:casos|expedientes)\b/.test(normalized);
+    const teamCount = caseCount && /\b(?:juan|jp|luis)\b/.test(normalized) && !/\d{5,}|\bbv\s*[- ]/.test(normalized);
+    const group = /\b(?:estadis?ticas?|distribucion|indicadores|(?:por|en cada|de cada) (?:tipo|estado|contraparte|responsable|abogado|etapa|pestana|ciudad))\b/.test(normalized);
+    const scopedStats = caseCount && cases.length && !teamCount && !group ? { ...assistantData, cases } : assistantData;
+    const stats = answerAssistantStatistics(text, scopedStats);
+    if (stats && (group || team || teamCount || caseCount || !cases.length && (!previous || explicit || !topic))) {
+      setAssistantLookupTopic(null);
+      assistantReply(stats);
+      return true;
+    }
+    if (cases.length === 1) {
+      showAssistantCase(cases[0], topic ?? assistantLookupTopic ?? "progress", text);
+      return true;
+    }
+    if (cases.length > 1) {
+      const requested = topic ?? assistantLookupTopic ?? "progress";
+      setAssistantCaseContext(null);
+      setAssistantLookupTopic(requested);
+      assistantReply(`Encontré ${cases.length} expedientes. Elige uno para consultar sus datos${cases.length > 6 ? " o escribe un nombre más completo" : ""}.`, {
+        caseIds: cases.slice(0, 6).map((item) => item.id),
+        caseAction: { kind: "answer", topic: requested, question: text },
+      });
+      return true;
+    }
+    if (topic === "agenda" || topic === "tasks" || topic === "reminders" || topic === "deadlines") {
+      const collective = team || /\b(?:mis|mios|mias|tengo|general|hoy|manana|semana|de juan|de luis|proximos|cuant[oa]s?)\b/.test(normalized);
+      if (!explicit || collective) {
+        if (previous && !collective) showAssistantCase(previous, topic, text);
+        else assistantReply(answerAssistantAgenda(text, assistantData).text, { action: "deadlines" });
+        return true;
+      }
+    }
+    if (topic && previous && !explicit && !assistantLookupTopic && !/\b(?:buscar|busca|otro|otra)\b/.test(normalized)) {
+      showAssistantCase(previous, topic, text);
+      return true;
+    }
+    if (stats) {
+      assistantReply(stats);
+      return true;
+    }
+    if (topic || assistantLookupTopic) {
+      if (explicit) setAssistantCaseContext(null);
+      setAssistantLookupTopic(topic ?? assistantLookupTopic ?? "progress");
+      assistantReply(explicit ? "No encontré un expediente con ese dato. Prueba con el nombre completo, la cédula o el número BV." : "¿De qué expediente? Escribe el nombre, el apellido, la cédula o el número BV.");
+      return true;
+    }
+    return false;
+  };
+
   const prepareAssistantFullPayment = (item: CaseRecord) => {
     const fees = amountValue(item.fees);
     const balance = Math.max(0, fees - amountValue(item.paid));
@@ -299,7 +490,7 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
       return;
     }
     setAssistantUpdateDraft(null);
-    setAssistantPaymentDraft({ caseId: item.id, date: localDateKey(new Date()) });
+    setAssistantPaymentDraft({ caseId: item.id, date: assistantData.today });
     setAssistantMessages((current) => [...current, { role: "assistant", text: `El saldo pendiente de ${item.client} es ${formatCOP(balance)}. Revisa el importe y la fecha antes de confirmar el pago total.` }]);
   };
   const sendAssistantMessage = (event: FormEvent<HTMLFormElement>) => {
@@ -307,20 +498,35 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
     const text = assistantQuery.trim();
     if (!text) return;
     const normalized = normalizeAssistantText(text);
-    const createRequest = isCreateCaseRequest(text);
-    const updateRequest = isUpdateCaseRequest(text);
-    const bulkRequest = createRequest && isBulkCaseRequest(text);
-    const taskRequest = /\b(tarea|demanda|radicar|presentar)\b/.test(normalized);
-    const deadlineRequest = /\b(plazo|alerta|vencimiento|vence|vencen)\b/.test(normalized);
-    const search = normalized.replace(/\b(busca|buscar|encuentra|muestra|mostrar|caso|casos|expediente|expedientes|de|del|la|el|los|las)\b/g, " ").trim();
-    const searchWords = search.split(/\s+/).filter((word) => word.length >= 2);
-    const matches = searchWords.length ? caseRecords.filter((item) => {
-      const haystack = normalizeAssistantText(`${item.client} ${item.nationalId ?? ""} ${item.type} ${item.counterparty} ${item.status} ${item.id}`);
-      return searchWords.every((word) => haystack.includes(word));
-    }).slice(0, 5) : [];
+    if (/\b(?:contrasena|clave)\s*(?:de\s+(?:la\s+)?)?(?:hl|historia laboral)\b/.test(normalized)) {
+      setAssistantQuery("");
+      setAssistantMessages((current) => [...current, { role: "assistant", text: "La contraseña HL se consulta y se actualiza en Datos del cliente, dentro del expediente." }]);
+      return;
+    }
+    const isQuestion = /^\W*(?:cuant[oa]s?|que|cual(?:es)?|como|cuando|quien|en que|hay)\b/.test(normalized);
+    const entry = assistantEntryRequest(text, assistantData.today);
+    const intake = looksLikeCaseIntake(text);
+    const caseCommand = /\b(?:crea(?:r|me)?|abr(?:e|ir)|nuevo|registrar|agregar)\s+(?:un\s+)?(?:caso|expediente)\b/.test(normalized);
+    const createRequest = intake || !isQuestion && (!entry || caseCommand) && isCreateCaseRequest(text);
+    const updateRequest = !createRequest && !isQuestion && isUpdateCaseRequest(text);
+    const fullPaymentRequest = !createRequest && !isQuestion && !/[¿?]/.test(text) && isFullPaymentMessage(text);
+    const bulkRequest = !intake && !caseCommand && createRequest && isBulkCaseRequest(text);
     setAssistantMessages((current) => [...current, { role: "user", text }]);
     setAssistantQuery("");
-    if (assistantCaseDraft && /\b(cancelar|cancela|olvidalo|descartar)\b/.test(normalized)) {
+    if (assistantEntryDraft && /^\W*(?:cancelar|cancela|olvidalo|descartar)(?: el borrador)?\W*$/.test(normalized)) {
+      setAssistantEntryDraft(null);
+      assistantReply("Borrador descartado.");
+      return;
+    }
+    if (entry && !createRequest) {
+      beginAssistantEntry(entry);
+      return;
+    }
+    if (assistantEntryDraft && !assistantEntryDraft.caseId && !isQuestion && !createRequest && !updateRequest && !fullPaymentRequest) {
+      proposeAssistantEntry(assistantEntryDraft, findAssistantCases(caseRecords, text));
+      return;
+    }
+    if (assistantCaseDraft && /^\W*(?:cancelar|cancela|olvidalo|descartar)(?: el borrador)?\W*$/.test(normalized)) {
       setAssistantCaseDraft(null);
       setAssistantMessages((current) => [...current, { role: "assistant", text: "Cancelé el borrador. No se creó ningún caso." }]);
     } else if (assistantUpdateDraft && /\b(cancelar|cancela|olvidalo|descartar)\b/.test(normalized)) {
@@ -334,7 +540,8 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
     } else if (bulkRequest) {
       setAssistantCaseDraft(null);
       setAssistantMessages((current) => [...current, { role: "assistant", text: "La importación de Excel aún no está disponible. Por ahora puedes crear casos uno por uno. No se ha guardado ningún caso." }]);
-    } else if (isFullPaymentMessage(text) && !assistantUpdateDraft) {
+    } else if (fullPaymentRequest && !assistantUpdateDraft) {
+      setAssistantEntryDraft(null);
       const found = findAssistantUpdateCases(text);
       if (found.length === 1) prepareAssistantFullPayment(found[0]);
       else {
@@ -343,10 +550,11 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
       }
     } else if (updateRequest && !assistantUpdateDraft) {
       setAssistantCaseDraft(null);
+      setAssistantEntryDraft(null);
       const found = findAssistantUpdateCases(text);
       if (found.length === 1) {
         setAssistantUpdateDraft({ caseId: found[0].id });
-        setAssistantMessages((current) => [...current, { role: "assistant", text: `Encontré ${found[0].client} (${found[0].id}). ¿Qué dato quieres cambiar? Puedo actualizar estado, responsable, tipo, contraparte, celular, correo o registrar un pago total.` }]);
+        setAssistantMessages((current) => [...current, { role: "assistant", text: `Encontré ${found[0].client} (${found[0].id}). ¿Qué dato quieres cambiar? Puedo actualizar estado, responsable, tipo, contraparte, celular, correo, ciudad del cliente, ciudad del trámite, radicación o registrar un pago total.` }]);
       } else {
         setAssistantUpdateDraft({});
         setAssistantMessages((current) => [...current, { role: "assistant", text: found.length ? "Encontré varios expedientes. Elige el que quieres actualizar." : "Claro. ¿Qué expediente quieres actualizar? Escribe el nombre del cliente, la cédula o el número BV.", caseIds: found.map((item) => item.id), action: found.length ? "select-update" : undefined }]);
@@ -358,12 +566,12 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
           if (assistantUpdateDraft.paymentIntent) prepareAssistantFullPayment(found[0]);
           else {
             setAssistantUpdateDraft({ caseId: found[0].id });
-            setAssistantMessages((current) => [...current, { role: "assistant", text: `Encontré ${found[0].client} (${found[0].id}). ¿Qué dato quieres cambiar? Puedo actualizar estado, responsable, tipo, contraparte, celular, correo o registrar un pago total.` }]);
+            setAssistantMessages((current) => [...current, { role: "assistant", text: `Encontré ${found[0].client} (${found[0].id}). ¿Qué dato quieres cambiar? Puedo actualizar estado, responsable, tipo, contraparte, celular, correo, ciudad del cliente, ciudad del trámite, radicación o registrar un pago total.` }]);
           }
         } else {
           setAssistantMessages((current) => [...current, { role: "assistant", text: found.length ? "Hay varios expedientes con ese dato. Elige uno de la lista." : "No encontré ese expediente. Prueba con más partes del nombre, la cédula o el número BV.", caseIds: found.map((item) => item.id), action: found.length ? "select-update" : undefined }]);
         }
-      } else if (isFullPaymentMessage(text)) {
+      } else if (fullPaymentRequest) {
         const item = caseRecords.find((record) => record.id === assistantUpdateDraft.caseId);
         if (item) prepareAssistantFullPayment(item);
       } else if (isClarificationRequest(text)) {
@@ -371,19 +579,15 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
       } else {
         const parsed = parseCaseUpdate(text, statuses, processTypes, counterparties, activeUser, assistantUpdateDraft.field);
         if (parsed.field === "note") {
-          setSelectedCaseId(assistantUpdateDraft.caseId);
-          setCaseTab("Propiedades");
-          setAssistantOpen(false);
-          setAssistantUpdateDraft(null);
-          setAssistantMessages((current) => [...current, { role: "assistant", text: "Las anotaciones se escriben dentro del expediente del cliente, en Propiedades." }]);
+          beginAssistantEntry({ kind: "note", lookup: "", text: parsed.value ?? "", date: assistantData.today, time: "" }, assistantUpdateDraft.caseId);
           return;
         }
         const draft = { ...assistantUpdateDraft, ...parsed };
         if (!draft.field) {
-          setAssistantMessages((current) => [...current, { role: "assistant", text: "¿Qué dato quieres cambiar? Puedo actualizar estado, responsable, tipo, contraparte, celular, correo o registrar un pago total." }]);
+          setAssistantMessages((current) => [...current, { role: "assistant", text: "¿Qué dato quieres cambiar? Puedo actualizar estado, responsable, tipo, contraparte, celular, correo, ciudad del cliente, ciudad del trámite, radicación o registrar un pago total." }]);
         } else if (!draft.value) {
           setAssistantUpdateDraft(draft);
-          const prompts: Record<CaseUpdateField, string> = { status: `¿Cuál será el nuevo estado? Opciones: ${statuses.join(", ")}.`, owner: "¿El responsable será Juan o Luis?", phone: "¿Cuál es el nuevo celular?", email: "¿Cuál es el nuevo correo?", counterparty: `¿Cuál es la nueva contraparte? Opciones: ${counterparties.join(", ")}.`, type: `¿Cuál es el nuevo tipo de proceso? Opciones: ${processTypes.join(", ")}.`, note: "¿Qué texto quieres agregar como nota?" };
+          const prompts: Record<CaseUpdateField, string> = { clientCity: "¿En qué ciudad vive el cliente?", filingCity: "¿En qué ciudad se tramita el caso?", filings: "¿Cuál es el número de radicación?", status: `¿Cuál será el nuevo estado? Opciones: ${statuses.join(", ")}.`, owner: "¿El responsable será Juan o Luis?", phone: "¿Cuál es el nuevo celular?", email: "¿Cuál es el nuevo correo?", counterparty: `¿Quiénes son las contrapartes? Opciones: ${counterparties.join(", ")}.`, type: `¿Cuál es el nuevo tipo de proceso? Opciones: ${processTypes.join(", ")}.`, note: "¿Qué texto quieres agregar como nota?" };
           setAssistantMessages((current) => [...current, { role: "assistant", text: prompts[draft.field!] }]);
         } else {
           setAssistantUpdateDraft(draft);
@@ -391,30 +595,26 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
         }
       }
     } else if (createRequest || assistantCaseDraft) {
-      const awaiting = assistantCaseDraft ? nextMissingCaseField(assistantCaseDraft) : undefined;
+      if (createRequest) setAssistantEntryDraft(null);
+      const awaiting = assistantCaseDraft ? invalidOrMissingCaseFields(assistantCaseDraft)[0] : undefined;
       if (awaiting && isClarificationRequest(text)) {
         setAssistantMessages((current) => [...current, { role: "assistant", text: explanationForCaseDraft(assistantCaseDraft!, awaiting) }]);
         return;
       }
-      const parsed = extractCaseDraft(text, processTypes, counterparties, awaiting, activeUser, assistantCaseDraft?.indemnityStage);
-      const draft = { ...assistantCaseDraft, ...parsed, owner: parsed.owner ?? assistantCaseDraft?.owner ?? activeUser };
+      if (assistantCaseDraft && /^(?:si|correcto|confirmar|crealo|crear|guardar|guardar caso|confirmar y crear)$/.test(normalized)) {
+        if (invalidOrMissingCaseFields(assistantCaseDraft).length) assistantReply(caseIntakeMessage(assistantCaseDraft));
+        else assistantReply("Pulsa «Confirmar y crear» para guardar los datos del borrador.");
+        return;
+      }
+      const draft = readCaseIntake(text, assistantCaseDraft, { cases: caseRecords, processTypes, counterparties, statuses, owner: activeUser });
       setAssistantCaseDraft(draft);
-      const missing = nextMissingCaseField(draft);
-      const rejectedStatus = awaiting === "type" && /^(pendiente|prospecto|cerrado|en consulta)$/i.test(normalized);
-      setAssistantMessages((current) => [...current, { role: "assistant", text: rejectedStatus ? `«${text}» indica el estado del caso. ${questionForCaseDraft(draft, "type")}` : missing ? questionForCaseDraft(draft, missing) : "Tengo los datos básicos. Revisa el resumen y confirma si quieres crear el caso. Puedes escribir una corrección antes de confirmar." }]);
-    } else if (taskRequest) {
-      setAssistantMessages((current) => [...current, { role: "assistant", text: "Abre el formulario de tarea y asóciala al expediente correcto.", action: "task" }]);
-    } else if (deadlineRequest) {
-      setAssistantMessages((current) => [...current, { role: "assistant", text: "Puedes revisar los plazos y alertas registrados.", action: "deadlines" }]);
-    } else if (matches.length) {
-      setAssistantMessages((current) => [...current, { role: "assistant", text: `Encontré ${matches.length} expediente${matches.length === 1 ? "" : "s"}.`, caseIds: matches.map((item) => item.id) }]);
-    } else {
-      setAssistantMessages((current) => [...current, { role: "assistant", text: "Puedo ayudarte a crear, buscar o actualizar un caso, crear una tarea y revisar plazos. Dime qué necesitas." }]);
+      assistantReply(caseIntakeMessage(draft));
+    } else if (!consultAssistant(text)) {
+      assistantReply(assistantEntryDraft
+        ? "Completa el borrador y usa el botón para guardarlo."
+        : "Puedes consultar un expediente, pedir estadísticas, crear un caso o adjuntar un documento. Para crear un caso, envíame juntos los datos que tengas.");
     }
   };
-  useEffect(() => {
-    if (assistantOpen) assistantEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [assistantMessages, assistantOpen]);
   useEffect(() => {
     if (activeSection !== "casos" || caseView !== "Lista") return;
     const viewport = document.querySelector<HTMLDivElement>('[data-bv-platform] .bv-case-table-scroll');
@@ -451,7 +651,7 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
       ...(item.annotations ?? []).filter((annotation) => annotation.reminderDate).map((annotation) => ({ date: annotation.reminderDate!, title: `Recordatorio · ${annotation.reference} · ${item.client}`, caseId: item.id, kind: "Recordatorio", owners: item.owners })),
     ]),
     ...tasks.filter((task) => task.dueDate).map((task) => ({ date: task.dueDate, title: `Tarea · ${task.title}`, caseId: task.caseId, kind: task.done ? "Tarea completada" : "Tarea", owners: [task.owner] })),
-    ...alerts.map((alert) => ({ date: alert.date, title: `Alerta · ${alert.title} · ${caseRecords.find((item) => item.id === alert.caseId)?.client ?? "Expediente"}`, caseId: alert.caseId, kind: alert.done ? "Alerta completada" : "Alerta", owners: [alert.owner] })),
+    ...alerts.map((alert) => ({ date: alert.date, title: `${alert.time ? `${alert.time} · ` : ""}${alert.title} · ${caseRecords.find((item) => item.id === alert.caseId)?.client ?? "Expediente"}`, caseId: alert.caseId, kind: alert.done ? "Alerta completada" : "Alerta", owners: [alert.owner] })),
   ];
   const calendarOffset = (new Date(calendarMonth.getFullYear(), calendarMonth.getMonth(), 1).getDay() + 6) % 7;
   const calendarCellCount = Math.ceil((calendarOffset + new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + 1, 0).getDate()) / 7) * 7;
@@ -464,51 +664,127 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
   const visibleActivity = activity.filter((entry) => `${entry.caseName} ${entry.action} ${entry.detail} ${entry.by}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()) && (filter === "Todos" || (filter === "Hoy" && entry.timestamp && new Date(entry.timestamp).toLocaleDateString("sv-SE") === todayKey) || entry.by.startsWith(filter)));
   const visibleCalendarEvents = calendarEvents.filter((entry) => {
     const linkedCase = caseRecords.find((item) => item.id === entry.caseId);
-    const matchesQuery = `${entry.title} ${entry.kind} ${linkedCase?.client ?? ""} ${linkedCase?.type ?? ""} ${linkedCase?.counterparty ?? ""}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+    const matchesQuery = `${entry.title} ${entry.kind} ${linkedCase?.client ?? ""} ${linkedCase?.type ?? ""} ${counterpartyLabel(linkedCase?.counterparty)}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
     return matchesQuery && (filter === "Todos" || (filter === "Hoy" && entry.date === todayKey) || entry.owners.some((owner) => owner.startsWith(filter)));
   });
-  const undatedCases = scopedCases.filter((item) => !item.dueDate && !item.alertDate && !(item.annotations ?? []).some((annotation) => annotation.reminderDate) && !tasks.some((task) => task.caseId === item.id && task.dueDate));
+  const undatedCases = scopedCases.filter((item) => !calendarEvents.some((entry) => entry.caseId === item.id));
+  const pageKey = JSON.stringify([activeSection, caseView, stageTab, query, filter, caseStatusFilter, caseTypeFilter, annotationOrder, homeDrilldownScope]);
+  const pageTotals: Partial<Record<SectionId, number>> = {
+    inicio: displayHomeCases.length,
+    casos: caseView === "Estadisticas" ? 0 : visibleCases.length,
+    clientes: clients.length,
+    documentos: documentCases.length,
+    pagos: paymentCases.length,
+    estadisticas: statistics.finance.length,
+    tareas: visibleTasks.length,
+    actividad: visibleActivity.length,
+    calendario: filter === "Hoy" ? 0 : undatedCases.length,
+  };
+  const pageTotal = pageTotals[activeSection] ?? 0;
+  const pageIndex = listPage.key === pageKey ? Math.min(listPage.index, Math.max(0, Math.ceil(pageTotal / pageSize) - 1)) : 0;
+  const pageRows = <T,>(rows: T[]) => rows.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize);
+  const casePage = pageRows(visibleCases);
   const filterOptions: Record<SectionId, string[]> = {
-    inicio: ["Todos", "Juan", "Luis", "Hoy"], clientes: ["Todos", "Juan", "Luis", "Activo"], casos: ["Todos", "Juan", "Luis"], tareas: ["Todos", "Juan", "Luis", "Hoy"], calendario: ["Todos", "Juan", "Luis", "Hoy"], documentos: ["Todos", "Juan", "Luis", "Sin documentos"], pagos: ["Todos", "Juan", "Luis", "Pendientes", "Pagados", "Sin honorarios"], estadisticas: ["Todos", "Juan", "Luis", "Hoy"], actividad: ["Todos", "Juan", "Luis", "Hoy"], configuracion: [],
+    inicio: ["Todos", "Juan", "Luis", "Hoy"], clientes: ["Todos", "Juan", "Luis", "Activo", "Sin cédula"], casos: ["Todos", "Juan", "Luis", "Sin cédula", "Sin contraparte"], tareas: ["Todos", "Juan", "Luis", "Hoy"], calendario: ["Todos", "Juan", "Luis", "Hoy"], documentos: ["Con documentos", "Todos", "Juan", "Luis", "Sin documentos"], pagos: ["Todos", "Con abonos", "Juan", "Luis", "Pendientes", "Pagados", "Sin honorarios"], estadisticas: ["Todos", "Juan", "Luis", "Hoy"], actividad: ["Todos", "Juan", "Luis", "Hoy"], configuracion: [],
   };
 
   const selectSection = (id: SectionId) => {
     window.scrollTo(0, 0);
     setActiveSection(id);
     setQuery("");
-    setFilter("Todos");
+    setFilter(id === "documentos" ? "Con documentos" : "Todos");
     setCaseStatusFilter("");
+    setCaseTypeFilter("");
     setHomeDrilldownScope(null);
     setSidebarOpen(false);
   };
 
+  const leaveAssistant = () => {
+    setAssistantOpen(false);
+    setSidebarOpen(false);
+  };
+
+  const returnToMenu = () => {
+    setAssistantOpen(false);
+    window.requestAnimationFrame(() => assistantLauncher.current?.focus({ preventScroll: true }));
+  };
+
+  const selectAssistantCase = (item: CaseRecord, message: AssistantMessage) => {
+    if (message.caseAction?.kind === "answer") {
+      showAssistantCase(item, message.caseAction.topic, message.caseAction.question);
+    } else if (message.caseAction?.kind === "entry") {
+      if (assistantEntryDraft?.id === message.caseAction.draftId && !assistantEntryDraft.caseId) proposeAssistantEntry(assistantEntryDraft, [item]);
+      else assistantReply("Puedes elegir el expediente desde el borrador actual.");
+    } else if (message.action !== "select-update") {
+      setAssistantCaseContext(item.id);
+      openCaseTab(item.id, message.caseAction?.kind === "documents" ? "Documentos" : "Propiedades");
+      leaveAssistant();
+    } else if (assistantUpdateDraft?.paymentIntent) {
+      prepareAssistantFullPayment(item);
+    } else {
+      setAssistantUpdateDraft({ caseId: item.id });
+      setAssistantMessages((current) => [...current, { role: "assistant", text: `Elegiste ${item.client} (${item.id}). ¿Qué dato quieres cambiar? Puedo actualizar estado, responsable, tipo, contraparte, celular, correo, ciudad del cliente, ciudad del trámite, radicación o registrar un pago total.` }]);
+    }
+  };
+
+  const openAssistantAgenda = () => {
+    leaveAssistant();
+    selectSection("inicio");
+    setFilter("Inicio: vencimiento");
+  };
+
+  const changeLocalUser = (user: string) => {
+    setLocalUser(user);
+    setAssistantMessages([]);
+    setAssistantQuery("");
+    setAssistantCaseDraft(null);
+    setAssistantUpdateDraft(null);
+    setAssistantPaymentDraft(null);
+    setAssistantEntryDraft(null);
+    setAssistantCaseContext(null);
+    setAssistantLookupTopic(null);
+  };
+
   const openHomeMetric = (metricFilter: string) => {
+    setStageTab("Todas");
     setHomeDrilldownScope(["Juan", "Luis", "Hoy"].includes(filter) ? filter : null);
     setActiveSection("casos");
     setCaseView("Lista");
     setFilter(metricFilter);
     setCaseStatusFilter("");
-    setQuery("");
+    setCaseTypeFilter("");
+  };
+
+  const saveTask = (draft: Pick<TaskRecord, "title" | "caseId" | "owner" | "priority" | "dueDate" | "dueTime">) => {
+    if (!draft.title.trim() || !caseRecords.some((item) => item.id === draft.caseId)) return false;
+    const now = new Date();
+    const task: TaskRecord = { ...draft, id: `T-${window.crypto.randomUUID()}`, title: draft.title.trim(), done: false, createdAt: now.toLocaleString("es-CO"), createdAtIso: now.toISOString() };
+    setTasks((current) => [task, ...current]);
+    updateCase(task.caseId, {}, "Creó tarea", task.title, { taskCreateId: task.id });
+    return true;
   };
 
   const createTask = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!newTask.title.trim() || !newTask.caseId || !caseRecords.some((item) => item.id === newTask.caseId)) return;
-    const task = { ...newTask, id: `T-${window.crypto.randomUUID()}`, title: newTask.title.trim(), done: false, createdAt: new Date().toLocaleString("es-CO"), createdAtIso: new Date().toISOString() };
-    setTasks((current) => [task, ...current]);
-    updateCase(newTask.caseId, {}, "Creó tarea", newTask.title.trim(), { taskCreateId: task.id });
+    if (!saveTask(newTask)) return;
     setShowNewTask(false);
     setNewTask({ title: "", caseId: "", owner: activeUser, priority: "Media", dueDate: "", dueTime: "" });
   };
 
+  const saveCalendarAlert = (draft: Pick<CalendarAlertRecord, "title" | "caseId" | "owner" | "date" | "time" | "url">) => {
+    const item = caseRecords.find((record) => record.id === draft.caseId);
+    const title = draft.title.trim();
+    if (!item || !title || !draft.date) return false;
+    const now = new Date();
+    const alert: CalendarAlertRecord = { ...draft, id: `A-${window.crypto.randomUUID()}`, title, owner: draft.owner || item.owners[0] || activeUser, createdAt: now.toLocaleString("es-CO"), createdAtIso: now.toISOString() };
+    setAlerts((current) => [alert, ...current]);
+    updateCase(item.id, {}, "Creó alerta de calendario", `${alert.date} · ${title} · ${alert.owner}`);
+    return true;
+  };
+
   const createCalendarAlert = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const item = caseRecords.find((record) => record.id === calendarAlertDraft.caseId);
-    const title = calendarAlertDraft.title.trim();
-    if (!item || !title) return;
-    const alert: CalendarAlertRecord = { id: `A-${window.crypto.randomUUID()}`, caseId: item.id, title, date: calendarSelectedDate, time: calendarAlertDraft.time, url: calendarAlertDraft.url.trim(), owner: calendarAlertDraft.owner || item.owners[0] || activeUser, createdAt: new Date().toLocaleString("es-CO"), createdAtIso: new Date().toISOString() };
-    setAlerts((current) => [alert, ...current]);
-    updateCase(item.id, {}, "Creó alerta de calendario", `${calendarSelectedDate} · ${title} · ${alert.owner}`);
+    if (!saveCalendarAlert({ ...calendarAlertDraft, date: calendarSelectedDate, url: calendarAlertDraft.url.trim() })) return;
     setCalendarAlertDraft({ caseId: "", title: "", owner: "", time: "", url: "" });
     setShowCalendarAlert(false);
   };
@@ -529,6 +805,7 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
   };
 
   const updateCase = (id: string, patch: Partial<CaseRecord>, action?: string, detail?: string, linkedUndo?: NonNullable<CaseHistoryEntry["undo"]>) => {
+    if (patch.counterparty !== undefined) patch = { ...patch, counterparty: caseCounterparties(patch.counterparty), counterpartySourceDate: "", counterpartySourceReference: "" };
     setCaseRecords((current) => current.map((item) => {
       if (item.id !== id) return item;
       const previous = Object.fromEntries(Object.keys(patch).map((key) => [key, item[key as keyof CaseRecord]])) as Partial<Omit<CaseRecord, "id" | "history">>;
@@ -538,6 +815,19 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
     }));
   };
 
+  const changeClientPriority = (caseId: string) => {
+    const group = clientGroups.get(caseId);
+    if (!group) return;
+    if (group.priority) {
+      for (const item of group.cases) {
+        if (item.priority) updateCase(item.id, { priority: false }, "Quitó prioridad del cliente", item.client);
+      }
+    } else {
+      updateCase(group.primary.id, { priority: true }, "Marcó cliente como importante", group.primary.client);
+    }
+    setListPage({ key: pageKey, index: 0 });
+  };
+
   const updateCustomValue = (caseId: string, field: CustomCaseField, value: string) => {
     const item = caseRecords.find((record) => record.id === caseId);
     if (!item || (item.customValues?.[field.id] ?? "") === value) return;
@@ -545,7 +835,7 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
     updateCase(caseId, { customValues: { ...item.customValues, [field.id]: value } }, `Actualizó ${field.name}`, `${item.customValues?.[field.id] || "Sin definir"} → ${value || "Sin definir"}`);
   };
 
-  const updateTableCaseField = (caseId: string, field: "counterparty" | "type" | "owners", value: string) => {
+  const updateTableCaseField = (caseId: string, field: "type" | "owners", value: string) => {
     const item = caseRecords.find((record) => record.id === caseId);
     if (!item) return;
     if (field === "owners") {
@@ -554,18 +844,46 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
       return;
     }
     if (item[field] === value) return;
-    const label = field === "type" ? "tipo" : "contraparte";
-    updateCase(caseId, { [field]: value }, `Actualizó ${label}`, `${item[field] || "Sin definir"} → ${value}`);
+    updateCase(caseId, { type: value }, "Actualizó tipo", `${item.type || "Sin definir"} → ${value}`);
   };
 
-  const openCaseTab = (caseId: string, tab: "Propiedades" | "Pagos" | "Datos del cliente", focusDeadline = false) => {
+  const registerCounterparty = (value: string) => {
+    const names = caseCounterparties(value).map((name) => counterparties.find((party) => counterpartyKey(party) === counterpartyKey(name)) ?? name);
+    if (names.length) setCounterparties((current) => caseCounterparties([...current, ...names]));
+    return names;
+  };
+
+  const updateCounterparties = (item: CaseRecord, names: string[], context = "") => {
+    const before = counterpartyLabel(item.counterparty);
+    const after = counterpartyLabel(names);
+    if (before !== after) updateCase(item.id, { counterparty: names }, "Actualizó contrapartes", [context, [before || "Por confirmar", after || "Por confirmar"].join(" → ")].filter(Boolean).join("\n"));
+  };
+
+  const openCaseTab = (caseId: string, tab: CaseDetailTab, focusDeadline = false) => {
     setSelectedCaseId(caseId);
     setCaseTab(tab);
-    if (focusDeadline) window.setTimeout(() => {
-      const scroller = document.querySelector<HTMLElement>('[role="dialog"][aria-label^="Expediente"] > div.overflow-y-auto');
-      const section = scroller?.querySelector<HTMLElement>("#bv-case-deadline");
-      if (scroller && section) scroller.scrollTo({ top: scroller.scrollTop + section.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12, behavior: "smooth" });
-    }, 0);
+    setDeadlineEditorCase(focusDeadline ? caseId : null);
+  };
+
+  const closeCase = () => {
+    setDeadlineEditorCase(null);
+    setSelectedCaseId(null);
+  };
+
+  const selectCaseTab = (tab: CaseDetailTab) => {
+    setDeadlineEditorCase(null);
+    setCaseTab(tab);
+  };
+
+  const moveCaseToStage = (item: CaseRecord, next: string) => {
+    const stage = registerStages.find((entry) => entry.stored === next);
+    if (!stage || primaryCaseStage(item) === stage.id) return;
+    const primary = clientGroups.get(item.id)?.primary ?? item;
+    updateCase(item.id, { customValues: { ...item.customValues, local_tipo: stage.stored }, stageTabs: [...new Set([...(item.stageTabs ?? []), stage.id])] }, "Cambió etapa del expediente", stage.id);
+    if (activeSection === "casos" && stageTab === primaryCaseStage(primary) && (primary.id === item.id || !["Cerrado", "Costas cobradas"].includes(item.status))) {
+      setStageTab(stage.id);
+      setListPage({ key: "", index: 0 });
+    }
   };
 
   const deleteCustomField = (id: string) => {
@@ -597,23 +915,36 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
         setAssistantUpdateDraft(null);
         return;
       }
-      updateCase(item.id, { status: value }, "Cambió estado", `${origin}\n${item.status} → ${value}`);
+      requestStatusChange(item.id, value, origin);
+    } else if (field === "filings") {
+      const existing = item.filings ?? (item.customValues?.local_radicado ? filingNumbers(item.customValues.local_radicado) : []);
+      const extra = filingNumbers(value).filter((entry) => !existing.some((prior) => prior.number === entry.number));
+      if (extra.length) updateCase(item.id, { filings: [...existing, ...extra] }, "Agregó radicación", origin + "\n" + extra.map((entry) => entry.number).join(" · "));
+      else {
+        setAssistantMessages((current) => [...current, { role: "assistant", text: "La radicación ya figura en este expediente." }]);
+        setAssistantUpdateDraft(null);
+        return;
+      }
+    } else if (field === "counterparty") {
+      updateCounterparties(item, value.split(" · "), origin);
     } else if (field === "note") {
-      setSelectedCaseId(item.id);
-      setCaseTab("Propiedades");
-      setAssistantOpen(false);
-      setAssistantUpdateDraft(null);
+      beginAssistantEntry({ kind: "note", lookup: "", text: value, date: assistantData.today, time: "" }, item.id);
       return;
     } else {
       const oldValue = field === "owner" ? item.owners.join(", ") : item[field] ?? "";
-      if (oldValue === value) {
+      const nextValue = field === "type" ? registerProcessType(value) : field === "email" ? normalizeClientEmail(value) : value;
+      if (nextValue === null) {
+        setAssistantUpdateDraft({ caseId: item.id, field });
+        setAssistantMessages((current) => [...current, { role: "assistant", text: "Escribe una dirección de correo completa y válida." }]);
+        return;
+      }
+      if (oldValue === nextValue) {
         setAssistantMessages((current) => [...current, { role: "assistant", text: "Ese expediente ya tiene ese valor. No hice cambios." }]);
         setAssistantUpdateDraft(null);
         return;
       }
-      const patch: Partial<CaseRecord> = field === "owner" ? { owners: [value] } : { [field]: value };
-      if (field === "type" && !processTypes.includes(value)) setProcessTypes((current) => [...current, value]);
-      updateCase(item.id, patch, `Actualizó ${assistantUpdateLabels[field].toLocaleLowerCase()}`, `${origin}\n${oldValue || "Vacío"} → ${value}`);
+      const patch: Partial<CaseRecord> = field === "owner" ? { owners: [nextValue] } : { [field]: nextValue };
+      updateCase(item.id, patch, `Actualizó ${assistantUpdateLabels[field].toLocaleLowerCase()}`, `${origin}\n${oldValue || "Vacío"} → ${nextValue}`);
     }
     setAssistantUpdateDraft(null);
     setAssistantMessages((current) => [...current, { role: "assistant", text: `Actualicé ${item.client} (${item.id}) y registré el cambio en el historial.`, caseIds: [item.id] }]);
@@ -682,13 +1013,18 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
     setAssistantMessages((current) => [...current, { role: "assistant", text: `Registré ${formatCOP(amount)} para completar los honorarios de ${item.client}. El saldo quedó en cero.`, caseIds: [item.id] }]);
   };
 
-  const addDocument = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!selectedCase || !documentForm.name.trim() || !documentForm.url.trim()) return;
-    const document: DocumentRecord = { id: `D-${window.crypto.randomUUID()}`, caseId: selectedCase.id, name: documentForm.name.trim(), category: documentCategories.includes(documentForm.category) ? documentForm.category : (documentCategories[0] ?? "Otros"), url: documentForm.url.trim(), addedAt: todayKey, by: activeUser };
+  const addDocument = (caseId: string, draft: Pick<DocumentRecord, "name" | "category" | "url">) => {
+    const document: DocumentRecord = { ...draft, id: "D-" + window.crypto.randomUUID(), caseId, addedAt: todayKey, by: activeUser };
     setDocuments((current) => [document, ...current]);
-    updateCase(selectedCase.id, {}, "Agregó documento", `${document.name} · ${document.category}`, { documentId: document.id });
-    setDocumentForm({ name: "", category: documentCategories[0] ?? "Otros", url: "" });
+    updateCase(caseId, {}, "Agregó documento", document.name + " · " + document.category, { documentId: document.id });
+  };
+
+  const uploadDocument = async (caseId: string, file: File, category: string) => {
+    if (!onDriveUpload) throw new Error("Inicia sesión para subir archivos.");
+    const commit = await onDriveUpload(caseId, file, category);
+    setDocuments((current) => addDriveDocument(current, commit.document));
+    setCaseRecords((current) => current.map((item) => addDriveDocumentToCase(item, commit)));
+    return commit;
   };
 
   const toggleTask = (task: TaskRecord, done: boolean) => {
@@ -696,61 +1032,125 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
     updateCase(task.caseId, {}, done ? "Completó tarea" : "Reabrió tarea", task.title, { taskState: { id: task.id, done: task.done, completedBy: task.completedBy } });
   };
 
-  const updateCaseText = (id: string, field: "client" | "nationalId" | "phone" | "email" | "relativeName" | "relativePhone" | "relativeRelationship" | "counterparty" | "type", value: string, label: string) => {
-    const current = caseRecords.find((item) => item.id === id);
-    if (!current || current[field] === value) return;
-    updateCase(id, { [field]: value }, `Actualizo ${label}`, `${current[field] || "Vacio"} -> ${value || "Vacio"}`);
-  };
-
-  const requestStatusChange = (caseId: string, next: string) => {
+  const requestStatusChange = (caseId: string, next: string, origin = "") => {
     const current = caseRecords.find((item) => item.id === caseId);
     if (!current || current.status === next) return;
-    updateCase(caseId, { status: next }, "Cambió estado", `${current.status} → ${next}`);
+    updateCase(caseId, { status: next, statusSourceDate: "" }, "Cambió estado", `${origin ? `${origin}\n` : ""}${current.status} → ${next}`);
   };
 
-  const saveCase = (data: typeof newCase, origin: "Formulario" | "Asistente guiado", customValues: Record<string, string> = {}) => {
-    if (!data.client.trim() || !data.nationalId.trim() || !data.phone.trim()) return;
-    if (!processTypes.includes(data.type)) setProcessTypes((current) => [...current, data.type]);
-    const id = `BV-${String(Date.now()).slice(-6)}`;
-    const item: CaseRecord = { id, client: data.client.trim().toLocaleUpperCase(), nationalId: data.nationalId.trim(), phone: data.phone.trim(), email: data.email.trim(), relativeName: data.relativeName.trim(), relativePhone: data.relativePhone.trim(), relativeRelationship: data.relativeRelationship, counterparty: data.counterparty, type: data.type, owners: [data.owner], status: data.status, alert: "Sin alerta", alertDate: "", dueDate: "", fees: "", paid: "", notes: [], annotations: [], customValues, driveUrl: "", history: [{ at: new Date().toLocaleString("es-CO"), timestamp: Date.now(), by: activeUser, action: "Caso creado", detail: `Origen: ${origin}\nEstado inicial: ${data.status}`, undo: { deleteCase: true } }] };
+  const registerProcessType = (value: string) => {
+    const type = resolveCaseType(value, processTypes);
+    if (type) setProcessTypes((current) => {
+      const existing = resolveCaseType(type, current);
+      return current.includes(existing) ? current : [...current, existing].sort((a, b) => a.localeCompare(b, "es"));
+    });
+    return type;
+  };
+
+  const saveCase = (data: typeof newCase, origin: "Formulario" | "Asistente guiado", createdAt: Date, customValues: Record<string, string> = {}, subject = "") => {
+    const nationalId = normalizeClientNationalId(data.nationalId);
+    const email = normalizeClientEmail(data.email);
+    if (!nationalId || email === null || !data.client.trim() || !data.phone.trim()) {
+      const message = !nationalId ? "Escribe una cédula de 5 a 11 dígitos." : email === null ? "Escribe una dirección de correo completa y válida." : "Completa el nombre y el celular del cliente.";
+      if (origin === "Formulario") setCaseFormError(message);
+      else setAssistantMessages((current) => [...current, { role: "assistant", text: message }]);
+      return null;
+    }
+    const type = registerProcessType(data.type) || unspecifiedCaseType;
+    const clientCity = normalizeCaseCity(data.clientCity);
+    const filingCity = normalizeCaseCity(data.filingCity);
+    if (data.clientCity.trim() && !clientCity || data.filingCity.trim() && !filingCity) {
+      const message = "Escribe una sola ciudad para el cliente y una sola ciudad para el trámite.";
+      if (origin === "Formulario") setCaseFormError(message);
+      else setAssistantMessages((current) => [...current, { role: "assistant", text: message }]);
+      return null;
+    }
+    const stage = registerStages.find((entry) => entry.stored === data.stage) ?? registerStages[0];
+    const filings = filingNumbers(data.filingNumber);
+    if (data.filingNumber.trim() && !filings.length) filings.push({ number: data.filingNumber.trim(), kind: "Referencia abreviada" });
+    const timestamp = createdAt.getTime();
+    const occupiedIds = new Set(caseRecords.map((record) => record.id));
+    const seed = window.crypto.getRandomValues(new Uint32Array(1))[0] % 90000000 + 10000000;
+    let sequence = seed;
+    while (occupiedIds.has(`BV-${sequence}`)) sequence = sequence === 99999999 ? 10000000 : sequence + 1;
+    const id = `BV-${sequence}`;
+    const item: CaseRecord = { id, client: data.client.trim().toLocaleUpperCase(), nationalId, clientCity, filingCity, filings, stageTabs: [stage.id], customValues: { ...customValues, local_tipo: stage.stored }, phone: data.phone.trim(), email, relativeName: data.relativeName.trim(), relativePhone: data.relativePhone.trim(), relativeRelationship: data.relativeRelationship, counterparty: caseCounterparties(data.counterparty), type, caseSubject: subject.trim() || undefined, owners: [data.owner], status: data.status, alert: "Sin alerta", alertDate: "", dueDate: "", fees: "", paid: "", notes: [], annotations: [], driveUrl: "", history: [{ at: createdAt.toLocaleString("es-CO"), timestamp, by: activeUser, action: "Caso creado", detail: `Origen: ${origin}\nEstado inicial: ${data.status}`, undo: { deleteCase: true } }] };
     setCaseRecords((current) => [item, ...current]);
+    setCounterparties((current) => caseCounterparties([...current, ...caseCounterparties(item.counterparty)]));
     setShowNewCase(false);
     setActiveSection("casos");
     setCaseView("Lista");
+    setStageTab("Todas");
     setFilter("Todos");
     setCaseStatusFilter("");
+    setCaseTypeFilter("");
     setHomeDrilldownScope(null);
     setQuery("");
-    setSelectedCaseId(id);
-    setCaseTab("Propiedades");
-    setNewCase({ client: "", nationalId: "", phone: "", email: "", relativeName: "", relativePhone: "", relativeRelationship: "", counterparty: "Colpensiones", type: initialProcessTypes[0], status: "Prospecto", owner: "Juan Valencia" });
+    if (origin === "Formulario") openCaseTab(id, "Propiedades");
+    setNewCase({ client: "", clientCity: "", filingCity: "", filingNumber: "", stage: "Expediente", nationalId: "", phone: "", email: "", relativeName: "", relativePhone: "", relativeRelationship: "", counterparty: [] as string[], type: initialProcessTypes[0], status: "Prospecto", owner: "Juan Valencia" });
     setNewCaseCustomValues({});
+    setNewCaseSubject("");
+    setCaseFormError("");
+    return item;
   };
 
   const createCase = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    saveCase(newCase, "Formulario", newCaseCustomValues);
+    saveCase(newCase, "Formulario", new Date(), newCaseCustomValues, newCaseSubject);
   };
 
   const confirmAssistantCase = () => {
     const draft = assistantCaseDraft;
-    if (!draft || nextMissingCaseField(draft)) return;
-    saveCase({ client: draft.client!, nationalId: draft.nationalId!, phone: draft.phone!, email: "", relativeName: "", relativePhone: "", relativeRelationship: "", counterparty: draft.counterparty!, type: draft.type!, status: "Prospecto", owner: draft.owner ?? activeUser }, "Asistente guiado");
+    if (!draft || invalidOrMissingCaseFields(draft).length || assistantIntakeDuplicate) return;
+    if (draft.status && draft.status !== "Prospecto" && !statuses.includes(draft.status)) {
+      assistantReply(`«${draft.status}» no figura en el catálogo. Selecciona el estado inicial del expediente.`);
+      return;
+    }
+    const created = saveCase({
+      client: draft.client!, clientCity: draft.clientCity ?? "", filingCity: draft.filingCity ?? "", filingNumber: draft.filingNumber ?? "",
+      stage: draft.stage ?? "Expediente", nationalId: draft.nationalId!, phone: draft.phone!.replace(/[()\s.-]/g, ""),
+      email: draft.email ?? "", relativeName: draft.relativeName ?? "", relativePhone: draft.relativePhone ?? "", relativeRelationship: draft.relativeRelationship ?? "",
+      counterparty: intakeCounterparties(draft.counterparty!), type: draft.type!, status: draft.status ?? "Prospecto", owner: draft.owner ?? activeUser,
+    }, "Asistente guiado", new Date(), {}, draft.subject);
+    if (!created) return;
     setAssistantCaseDraft(null);
-    setAssistantOpen(false);
+    setAssistantCaseContext(created.id);
+    setAssistantLookupTopic(null);
+    assistantReply(`Creé el expediente de ${created.client} · ${created.id}.${onDriveUpload ? " Puedes adjuntar sus documentos ahora." : ""}`, { caseIds: [created.id] });
   };
 
-  const addCaseNote = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!selectedCase || !newNote.trim()) return;
-    const note = newNote.trim();
-    const annotation: CaseAnnotation = { date: newNoteDate, reference: newNoteReference.trim() || "Anotacion", text: note, by: activeUser, reminderDate: newNoteReminderDate || undefined };
+  const addCaseNote = (caseId: string, draft: Omit<CaseAnnotation, "by">) => {
+    const item = caseRecords.find((record) => record.id === caseId);
+    if (!item) return false;
+    const note = draft.text;
+    const annotation: CaseAnnotation = { ...draft, by: activeUser };
     const noteLine = `${annotation.date} · ${annotation.reference}: ${annotation.text}${annotation.reminderDate ? ` · Recordarme ${annotation.reminderDate}` : ""}`;
-    updateCase(selectedCase.id, { notes: [noteLine, ...selectedCase.notes], annotations: [annotation, ...(selectedCase.annotations ?? [])] }, "Agrego una anotacion", noteLine);
-    setNewNote("");
-    setNewNoteReference("");
-    setNewNoteReminderDate("");
-    setNewNoteDate(localDateKey(new Date()));
+    const assignment = item.status !== "Cerrado" ? juanAssignment(note) : "";
+    const existing = tasks.some((task) => task.caseId === caseId && task.owner === juanOwner && !task.done && normalizeAssistantText(task.title) === normalizeAssistantText(assignment));
+    const assignedTask: TaskRecord | undefined = assignment && !existing ? {
+      id: "T-" + window.crypto.randomUUID(), title: assignment, caseId, owner: juanOwner,
+      priority: "Media", done: false, dueDate: assignmentDeadline(assignment), createdAt: annotation.date,
+      source: "annotation", sourceNoteDate: annotation.date, sourceNoteReference: annotation.reference,
+    } : undefined;
+    if (assignedTask) setTasks((current) => [assignedTask, ...current]);
+    updateCase(caseId, { notes: [noteLine, ...item.notes], annotations: [annotation, ...(item.annotations ?? [])] }, "Agregó una anotación",
+      assignedTask ? noteLine + "\nTarea asignada a Juan Pablo Valencia" : noteLine, assignedTask ? { taskCreateId: assignedTask.id } : undefined);
+    return true;
+  };
+
+  const saveAssistantEntry = (values: AssistantEntryValues) => {
+    if (!assistantEntryDraft || !assistantEntryCase || assistantEntryDraft.kind === "document") return false;
+    const { kind } = assistantEntryDraft;
+    const { id: caseId, client } = assistantEntryCase;
+    const { text, date, time, owner, priority, reference, reminderDate } = values;
+    const saved = kind === "note" ? addCaseNote(caseId, { text, date, reference, reminderDate: reminderDate || undefined })
+      : kind === "task" ? saveTask({ title: text, caseId, owner, priority, dueDate: date, dueTime: time })
+        : saveCalendarAlert({ title: text, caseId, owner, date, time });
+    if (!saved) return false;
+    const when = kind === "note" ? reminderDate : date;
+    assistantReply(`Guardé ${kind === "reminder" ? "el" : "la"} ${entryLabels[kind]} en ${client} · ${caseId}.${when ? ` ${kind === "task" ? "Fecha límite" : "Recordatorio"} · ${assistantDateLabel(when)}${time ? " a las " + time : ""}.` : ""}`, { caseIds: [caseId] });
+    setAssistantEntryDraft(null);
+    return true;
   };
 
   const downloadLocalBackup = () => {
@@ -766,66 +1166,197 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
   };
 
   return (
-    <div data-bv-platform className="min-h-screen min-w-0 bg-[#f8f9fa] text-slate-800">
+    <div data-bv-platform className={cn("min-h-screen min-w-0 bg-white text-slate-800", assistantOpen ? "[--bv-sidebar-width:360px]" : sidebarCollapsed ? "[--bv-sidebar-width:56px]" : "[--bv-sidebar-width:192px]")}>
       {storageError && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-950"><span>{storageError}</span><button type="button" onClick={downloadLocalBackup} className="border border-amber-500 px-2 py-1 font-medium">Descargar copia</button></div>}
-      {paymentOpen && <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/35 p-3" onMouseDown={(event) => { if (event.target === event.currentTarget) setPaymentOpen(false); }}><form onSubmit={recordPayment} className="w-full max-w-md border border-slate-200 bg-white shadow-xl"><div className="border-b border-slate-200 px-4 py-3"><h2 className="text-sm font-semibold">Registrar pago</h2></div><div className="space-y-3 p-4"><label className="block text-xs text-slate-600">Expediente<select required value={paymentForm.caseId} onChange={(event) => setPaymentForm({ ...paymentForm, caseId: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm"><option value="">Seleccionar caso</option>{caseRecords.map((item) => <option key={item.id} value={item.id}>{item.client} · {item.type}</option>)}</select></label><div className="grid gap-3 sm:grid-cols-2"><label className="text-xs text-slate-600">Valor recibido<input required min="1" type="number" value={paymentForm.amount} onChange={(event) => setPaymentForm({ ...paymentForm, amount: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm" /></label><label className="text-xs text-slate-600">Fecha del pago<input required type="date" value={paymentForm.date} onChange={(event) => setPaymentForm({ ...paymentForm, date: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm" /></label></div><label className="block text-xs text-slate-600">Nota<input value={paymentForm.note} onChange={(event) => setPaymentForm({ ...paymentForm, note: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm" placeholder="Referencia o medio de pago" /></label></div><div className="flex justify-end gap-2 border-t border-slate-200 px-4 py-3"><button type="button" onClick={() => setPaymentOpen(false)} className="px-3 py-2 text-xs">Cancelar</button><button className="bg-[#10263C] px-3 py-2 text-xs text-white">Guardar pago</button></div></form></div>}
-      <header className="sticky top-0 z-40 flex h-12 items-center justify-between border-b border-[#25445f] bg-[#10263C] px-3 lg:hidden">
-        <span className="text-sm font-semibold text-white">Barrios Valencia</span>
-        <button type="button" onClick={() => setSidebarOpen((value) => !value)} aria-label={sidebarOpen ? "Cerrar menu" : "Abrir menu"} className="inline-flex h-9 w-9 items-center justify-center text-white">
+      {paymentOpen && <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/35 p-3" onMouseDown={(event) => { if (event.target === event.currentTarget) setPaymentOpen(false); }}>
+        <form role="dialog" aria-modal="true" aria-label="Registrar pago" onSubmit={recordPayment} onKeyDown={(event) => { if (event.key === "Escape") setPaymentOpen(false); }} className="max-h-[calc(100dvh-1.5rem)] w-full max-w-md overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl">
+          <header className="border-b border-slate-200 px-4 py-3">
+            <h2 className="text-sm font-semibold text-[#10263c]">Registrar pago</h2>
+          </header>
+          <div className="grid gap-3 p-4 sm:grid-cols-2">
+            <label className={cn(caseLabel, "sm:col-span-2")}>Expediente
+              <select required value={paymentForm.caseId} onChange={(event) => setPaymentForm({ ...paymentForm, caseId: event.target.value })} className={caseField}>
+                <option value="">Seleccionar caso</option>
+                {caseRecords.map((item) => <option key={item.id} value={item.id}>{item.client} · {item.type}</option>)}
+              </select>
+            </label>
+            <label className={caseLabel}>Valor recibido
+              <input autoFocus required min="1" type="number" value={paymentForm.amount} onChange={(event) => setPaymentForm({ ...paymentForm, amount: event.target.value })} className={caseField} />
+            </label>
+            <label className={caseLabel}>Fecha del pago
+              <input required type="date" value={paymentForm.date} onChange={(event) => setPaymentForm({ ...paymentForm, date: event.target.value })} className={caseField} />
+            </label>
+            <label className={cn(caseLabel, "sm:col-span-2")}>Nota
+              <input value={paymentForm.note} onChange={(event) => setPaymentForm({ ...paymentForm, note: event.target.value })} className={caseField} placeholder="Referencia o medio de pago" />
+            </label>
+          </div>
+          <div className="border-t border-slate-200 px-4 py-3">
+            <CaseFormActions onCancel={() => setPaymentOpen(false)} submitLabel="Guardar pago" />
+          </div>
+        </form>
+      </div>}
+      <header className="sticky top-0 z-40 flex h-12 items-center justify-between border-b border-slate-200 bg-white px-3 lg:hidden">
+        <span className="text-sm font-semibold text-slate-900">Barrios Valencia</span>
+        <button type="button" onClick={() => sidebarOpen ? leaveAssistant() : setSidebarOpen(true)} aria-label={sidebarOpen ? "Cerrar menú" : "Abrir menú"} aria-expanded={sidebarOpen} aria-controls="bv-workspace-sidebar" className="inline-flex h-9 w-9 items-center justify-center rounded-md text-slate-700 hover:bg-slate-50">
           <Icon name={sidebarOpen ? "close" : "menu"} className="h-[18px] w-[18px]" />
         </button>
       </header>
 
-      {sidebarOpen && <button type="button" aria-label="Cerrar menu" className="fixed inset-0 top-12 z-30 bg-slate-950/25 lg:hidden" onClick={() => setSidebarOpen(false)} />}
+      {sidebarOpen && <button type="button" aria-label="Cerrar barra lateral" className="fixed inset-0 top-12 z-30 bg-slate-950/25 lg:hidden" onClick={leaveAssistant} />}
 
-      <aside className={cn("fixed bottom-0 left-0 z-40 flex flex-col border-r border-slate-200 bg-white px-2 py-3 transition-all duration-200 lg:top-0", sidebarOpen ? "top-12 w-52" : "top-12 hidden w-52 lg:flex", sidebarCollapsed ? "lg:w-[56px]" : "lg:w-[192px]")}>
-        <div className={cn("flex h-10 items-center gap-2 px-1", sidebarCollapsed && "lg:justify-center lg:px-0")}>
-          <Image src="/barriosvalencia.png" alt="Barrios Valencia" width={36} height={36} className={cn("h-8 w-8 shrink-0 object-contain", sidebarCollapsed && "lg:hidden")} priority />
-          <div className={cn("min-w-0", sidebarCollapsed && "lg:hidden")}>
-            <Link href="/" className="block truncate text-[13px] font-semibold text-slate-900">Barrios Valencia</Link>
-            <p className="text-[11px] text-slate-500">Gestion juridica</p>
-          </div>
-          <button type="button" onClick={() => setSidebarCollapsed((value) => !value)} aria-label={sidebarCollapsed ? "Expandir barra lateral" : "Ocultar barra lateral"} title={sidebarCollapsed ? "Expandir" : "Ocultar"} className={cn("ml-auto hidden h-7 w-7 items-center justify-center text-slate-500 hover:bg-slate-100 lg:flex", sidebarCollapsed && "lg:ml-0")}>
-            <Icon name="chevron" className={cn("h-4 w-4 transition", !sidebarCollapsed && "rotate-180")} />
-          </button>
-        </div>
-
-        <p className={cn("mb-1 mt-6 px-2 text-[10px] font-semibold uppercase text-slate-400", sidebarCollapsed && "lg:hidden")}>Espacio de trabajo</p>
-        <nav className="space-y-0.5" aria-label="Navegacion de plataforma">
-          {menuItems.map((item) => (
-            <button key={item.id} type="button" onClick={() => selectSection(item.id)} aria-current={activeSection === item.id ? "page" : undefined} title={sidebarCollapsed ? item.label : undefined} className={cn("flex h-8 w-full items-center gap-2 border-l-2 px-2 text-left text-[12px] transition", sidebarCollapsed && "lg:justify-center lg:px-0", activeSection === item.id ? "border-[#A1805E] bg-[#f4f1ed] font-medium text-[#10263C]" : "border-transparent text-slate-600 hover:bg-slate-50 hover:text-slate-900")}>
-              <Icon name={item.id} className="h-[17px] w-[17px] shrink-0" />
-              <span className={cn(sidebarCollapsed && "lg:hidden")}>{item.label}</span>
+      <aside id="bv-workspace-sidebar" aria-label="Barra lateral de la plataforma" className={cn("fixed inset-y-0 left-0 top-12 z-40 flex min-h-0 flex-col border-r border-slate-200 bg-white transition-[width] duration-200 motion-reduce:transition-none lg:top-0 lg:w-[var(--bv-sidebar-width)]",
+        !sidebarOpen && "hidden lg:flex", assistantOpen ? "w-[min(100vw,420px)]" : "w-52 px-2 py-3")}>
+        {assistantOpen ? <SidebarAssistant
+          user={activeUser}
+          query={assistantQuery}
+          messages={assistantMessages}
+          cases={caseRecords}
+          onQueryChange={setAssistantQuery}
+          onSubmit={sendAssistantMessage}
+          onCaseSelect={selectAssistantCase}
+          onOpenAgenda={openAssistantAgenda}
+          onBack={returnToMenu}
+          onAttach={onDriveUpload ? () => {
+            if (assistantCaseDraft) assistantReply("Confirma la creación del expediente para adjuntar sus documentos.");
+            else assistantEntryShortcut("document");
+          } : undefined}
+          caseActions={assistantCurrentCase && !assistantEntryDraft && !assistantCaseDraft && !assistantPaymentDraft && !assistantUpdateDraft ? {
+            name: assistantCurrentCase.client,
+            onSelect: assistantEntryShortcut,
+          } : undefined}
+          shortcuts={[
+            { label: "Cuántos casos", onSelect: () => consultAssistant("¿Cuántos casos tenemos?") },
+            { label: "Estadísticas", onSelect: () => consultAssistant("Estadísticas generales") },
+            { label: "Consultar caso", onSelect: () => { setAssistantLookupTopic("progress"); assistantReply("Escribe el nombre, el apellido, la cédula o el número BV."); } },
+            { label: "Agregar anotación", onSelect: () => assistantEntryShortcut("note") },
+            { label: "Crear tarea", onSelect: () => assistantEntryShortcut("task") },
+            { label: "Crear recordatorio", onSelect: () => assistantEntryShortcut("reminder") },
+            { label: "Crear caso", onSelect: () => {
+              setAssistantCaseDraft({ owner: activeUser });
+              assistantReply("Envíame juntos los datos que tengas del cliente y del caso. Puedes pegar varias líneas con nombre, cédula, celular, tipo de proceso y contrapartes. Revisaré qué falta antes de crear el expediente.");
+            } },
+            ...(onDriveUpload ? [{ label: "Subir documento", onSelect: () => assistantEntryShortcut("document") }] : []),
+            { label: "Actualizar caso", onSelect: () => { setAssistantUpdateDraft({}); setAssistantMessages([{ role: "assistant", text: "¿Qué expediente quieres actualizar? Escribe el nombre del cliente, la cédula o el número BV." }]); } },
+            { label: "Revisar plazos", onSelect: () => consultAssistant("Plazos y alertas") },
+            { label: "Registrar pago total", onSelect: () => setAssistantQuery("Registrar pago total") },
+          ]}
+        >
+          {assistantEntryDraft && assistantEntryCase && (assistantEntryDraft.kind === "document" ? onDriveUpload && <section aria-label="Adjuntar documentos al expediente" className="mt-4 border-t border-slate-200 pt-3">
+            <h3 className="text-sm font-semibold text-[#10263c]">Adjuntar a Drive</h3>
+            <p className="mb-3 mt-1 break-words text-xs text-slate-600">{assistantEntryCase.client} · {assistantEntryCase.id}</p>
+            <CaseDriveUpload key={assistantEntryDraft.id} categories={documentCategories}
+              onUpload={(file, category) => uploadDocument(assistantEntryCase.id, file, category)}
+              onCancel={() => setAssistantEntryDraft(null)}
+              onComplete={(count) => {
+                setAssistantEntryDraft((previous) => previous?.id === assistantEntryDraft.id ? null : previous);
+                assistantReply(`${count === 1 ? "Guardé un archivo" : `Guardé ${count} archivos`} en el Drive de ${assistantEntryCase.client} · ${assistantEntryCase.id}. Puedes verlos en Documentos.`, { caseIds: [assistantEntryCase.id], caseAction: { kind: "documents" } });
+              }}
+            />
+          </section> : <AssistantEntryForm
+            key={assistantEntryDraft.id}
+            draft={{ ...assistantEntryDraft, kind: assistantEntryDraft.kind }}
+            item={assistantEntryCase}
+            today={assistantData.today}
+            user={activeUser}
+            onSave={saveAssistantEntry}
+            onCancel={() => { setAssistantEntryDraft(null); assistantReply("Borrador descartado."); }}
+          />)}
+          {assistantCaseDraft && <AssistantCaseForm
+            draft={assistantCaseDraft}
+            statuses={statuses}
+            processTypes={processTypes}
+            counterparties={counterparties}
+            user={activeUser}
+            duplicate={assistantIntakeDuplicate}
+            onChange={(patch) => setAssistantCaseDraft((previous) => previous ? patchCaseIntake(previous, patch) : previous)}
+            onCancel={() => { setAssistantCaseDraft(null); assistantReply("Borrador descartado."); }}
+            onCreate={confirmAssistantCase}
+            onOpenDuplicate={(item) => showAssistantCase(item, "progress", "")}
+          />}
+          {assistantUpdateDraft && assistantUpdateCase && <section aria-label="Actualizar expediente" className="mt-4 border-t border-slate-200 pt-3">
+            <h3 className="text-sm font-semibold text-[#10263c]">Actualizar expediente</h3>
+            <p className="mt-1 break-words text-xs text-slate-600">{assistantUpdateCase.client} · {assistantUpdateCase.id}</p>
+            {assistantUpdateDraft.field && assistantUpdateDraft.value && <CaseFacts className="mt-3 grid-cols-1" items={[
+              { label: "Dato", value: assistantUpdateLabels[assistantUpdateDraft.field] },
+              { label: "Actual", value: assistantUpdateDraft.field === "owner" ? assistantUpdateCase.owners.map(displayPlatformPerson).join(", ") : assistantUpdateDraft.field === "note" ? "Se agregará una nota" : assistantUpdateDraft.field === "filings" ? assistantUpdateCase.filings?.map((entry) => entry.number).join(" · ") || "Sin radicación" : String(assistantUpdateCase[assistantUpdateDraft.field] ?? "") || "Vacío" },
+              { label: "Nuevo", value: assistantUpdateDraft.value },
+            ]} />}
+            <div className="mt-3 flex flex-wrap justify-end gap-2">
+              <button type="button" onClick={() => { setAssistantUpdateDraft(null); setAssistantMessages((current) => [...current, { role: "assistant", text: "Cancelé el cambio. El expediente no se modificó." }]); }} className={caseSecondaryButton}>Cancelar</button>
+              {assistantUpdateDraft.field && assistantUpdateDraft.value && <button type="button" onClick={confirmAssistantUpdate} className={casePrimaryButton}>Confirmar cambio</button>}
+            </div>
+          </section>}
+          {assistantPaymentDraft && assistantPaymentCase && <section aria-label="Confirmar pago total" className="mt-4 border-t border-slate-200 pt-3">
+            <h3 className="text-sm font-semibold text-[#10263c]">Confirmar pago total</h3>
+            <p className="mt-1 break-words text-xs text-slate-600">{assistantPaymentCase.client} · {assistantPaymentCase.id}</p>
+            <CaseFacts className="mt-3" items={[
+              { label: "Honorarios", value: formatCOP(amountValue(assistantPaymentCase.fees)) },
+              { label: "Ya pagado", value: formatCOP(amountValue(assistantPaymentCase.paid)) },
+              { label: "Pago a registrar", value: formatCOP(assistantPaymentBalance) },
+            ]} />
+            <label className={cn(caseLabel, "mt-3")}>Fecha del pago
+              <input type="date" value={assistantPaymentDraft.date} onChange={(event) => setAssistantPaymentDraft({ ...assistantPaymentDraft, date: event.target.value })} className={caseField} />
+            </label>
+            <div className="mt-3 flex flex-wrap justify-end gap-2">
+              <button type="button" onClick={() => setAssistantPaymentDraft(null)} className={caseSecondaryButton}>Cancelar</button>
+              <button type="button" disabled={!assistantPaymentDraft.date || !assistantPaymentBalance} onClick={confirmAssistantPayment} className={casePrimaryButton}>Registrar pago</button>
+            </div>
+          </section>}
+        </SidebarAssistant> : <>
+          <div className={cn("flex h-10 shrink-0 items-center gap-2 px-1", sidebarCollapsed && "lg:justify-center lg:px-0")}>
+            <Image src="/barriosvalencia.png" alt="" width={36} height={36} className={cn("h-8 w-8 shrink-0 object-contain", sidebarCollapsed && "lg:hidden")} priority />
+            <div className={cn("min-w-0", sidebarCollapsed && "lg:hidden")}>
+              <Link href="/" className="block truncate text-[13px] font-semibold text-slate-900">Barrios Valencia</Link>
+              <p className="text-[11px] text-slate-500">Gestión jurídica</p>
+            </div>
+            <button type="button" onClick={() => setSidebarCollapsed((value) => !value)} aria-label={sidebarCollapsed ? "Expandir barra lateral" : "Contraer barra lateral"} className={cn("ml-auto hidden h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 lg:flex", sidebarCollapsed && "lg:ml-0")}>
+              <Icon name="chevron" className={cn("h-4 w-4 transition", !sidebarCollapsed && "rotate-180")} />
             </button>
-          ))}
-        </nav>
+          </div>
 
-        <div className="mt-auto border-t border-slate-200 px-1 pt-3">
-          <p className={cn("truncate text-[12px] font-medium text-slate-900", sidebarCollapsed && "lg:hidden")}>{activeUser}</p>
-          <p className={cn("mt-0.5 truncate text-[11px] text-slate-500", sidebarCollapsed && "lg:hidden")}>Usuario activo</p>
-          {onSignOut && <button type="button" onClick={onSignOut} className={cn("mt-2 text-[11px] text-slate-500 hover:text-slate-900", sidebarCollapsed && "lg:w-full lg:text-center")}>{sidebarCollapsed ? "Salir" : "Cerrar sesión"}</button>}
-        </div>
+          <p className={cn("mb-1 mt-6 shrink-0 px-2 text-[10px] font-semibold uppercase text-slate-500", sidebarCollapsed && "lg:hidden")}>Espacio de trabajo</p>
+          <nav className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-y-contain" aria-label="Navegación de plataforma">
+            {menuItems.map((item) => (
+              <button key={item.id} type="button" onClick={() => selectSection(item.id)} aria-current={activeSection === item.id ? "page" : undefined} title={sidebarCollapsed ? item.label : undefined} className={cn("flex h-8 w-full items-center gap-2 border-l-2 px-2 text-left text-[12px] transition", sidebarCollapsed && "lg:justify-center lg:px-0", activeSection === item.id ? "border-[#A1805E] bg-[#f4f1ed] font-medium text-[#10263C]" : "border-transparent text-slate-600 hover:bg-slate-50 hover:text-slate-900")}>
+                <Icon name={item.id} className="h-[17px] w-[17px] shrink-0" />
+                <span className={cn(sidebarCollapsed && "lg:sr-only")}>{item.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          <footer className="mt-2 shrink-0 border-t border-slate-200 pt-2">
+            <button ref={assistantLauncher} type="button" onClick={() => setAssistantOpen(true)} aria-label={`Abrir asistente de ${sessionName}`} title={`Asistente · ${sessionName}`} className={cn("flex min-h-12 w-full items-center gap-2 rounded-lg bg-[#f1f6fb] px-1.5 py-1.5 text-left hover:bg-[#e6f0fa] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#16467a]", sidebarCollapsed && "lg:justify-center lg:px-0")}>
+              <SessionAvatar user={activeUser} />
+              <span className={cn("min-w-0 flex-1", sidebarCollapsed && "lg:hidden")}>
+                <span className="block text-xs font-semibold text-[#10263c]">Asistente</span>
+                <span className="block truncate text-[10px] text-slate-600">{sessionName}</span>
+              </span>
+              <Icon name="chevron" className={cn("h-3.5 w-3.5 shrink-0 text-[#315875]", sidebarCollapsed && "lg:hidden")} />
+            </button>
+            {onSignOut && <button type="button" onClick={onSignOut} aria-label="Cerrar sesión" className="mt-1 min-h-8 w-full px-1 text-center text-[11px] text-slate-600 hover:text-slate-900">{sidebarCollapsed ? "Salir" : "Cerrar sesión"}</button>}
+          </footer>
+        </>}
       </aside>
 
-      <div className={cn("min-w-0 transition-[margin] duration-200", sidebarCollapsed ? "lg:ml-[56px]" : "lg:ml-[192px]")}>
-        <header className="border-b border-[#25445f] bg-[#10263C] px-4 py-3 sm:px-6">
+      <div className="min-w-0 transition-[margin] duration-200 motion-reduce:transition-none lg:ml-[var(--bv-sidebar-width)]">
+        <header className="border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
           <div className="mx-auto flex max-w-[1500px] items-center justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-[10px] font-medium uppercase text-slate-300">{active.eyebrow}</p>
-              <h1 className="mt-0.5 text-lg font-semibold leading-6 text-white">{active.title}</h1>
+              <p className="text-[10px] font-medium uppercase text-slate-500">{active.eyebrow}</p>
+              <h1 className="mt-0.5 text-xl font-semibold leading-7 text-slate-900">{active.title}</h1>
             </div>
             <div className="flex items-center gap-2">
-              <label className="hidden items-center gap-1 text-[11px] text-slate-300 sm:flex">Usuario
-                {signedInUser ? <span className="text-xs font-medium text-white">{signedInUser}</span> : <select value={activeUser} onChange={(event) => setActiveUser(event.target.value)} className="border-0 bg-[#10263C] py-1 text-xs font-medium text-white outline-none"><option>Juan Valencia</option><option>Luis Hernando Barrios</option></select>}
-              </label>
-              {activeSection === "casos" && <button onClick={() => setShowNewCase(true)} className="shrink-0 bg-white px-3 py-2 text-xs font-medium text-[#10263C] hover:bg-slate-100">+ Nuevo caso</button>}
-              {activeSection === "tareas" && <button onClick={() => { setNewTask((current) => ({ ...current, owner: activeUser })); setShowNewTask(true); }} className="shrink-0 bg-white px-3 py-2 text-xs font-medium text-[#10263C] hover:bg-slate-100">+ Nueva tarea</button>}
-              {activeSection === "pagos" && <button onClick={() => { setPaymentForm((current) => ({ ...current, caseId: caseRecords[0]?.id ?? "" })); setPaymentOpen(true); }} className="shrink-0 bg-white px-3 py-2 text-xs font-medium text-[#10263C] hover:bg-slate-100">+ Registrar pago</button>}
+              {!signedInUser && <select aria-label="Usuario activo" value={localUser} onChange={(event) => changeLocalUser(event.target.value)} className="hidden border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 sm:block">
+                <option value={juanOwner}>{displayPlatformPerson(juanOwner)}</option><option>Luis Hernando Barrios</option>
+              </select>}
+              {activeSection === "casos" && <button onClick={() => { setCaseFormError(""); setShowNewCase(true); }} className="shrink-0 bg-[#10263C] px-3 py-2 text-xs font-medium text-white hover:bg-[#25445f]">+ Nuevo caso</button>}
+              {activeSection === "tareas" && <button onClick={() => { setNewTask((current) => ({ ...current, owner: activeUser })); setShowNewTask(true); }} className="shrink-0 bg-[#10263C] px-3 py-2 text-xs font-medium text-white hover:bg-[#25445f]">+ Nueva tarea</button>}
+              {activeSection === "pagos" && <button onClick={() => { setPaymentForm((current) => ({ ...current, caseId: caseRecords[0]?.id ?? "" })); setPaymentOpen(true); }} className="shrink-0 bg-[#10263C] px-3 py-2 text-xs font-medium text-white hover:bg-[#25445f]">+ Registrar pago</button>}
             </div>
           </div>
         </header>
 
-        <main className="mx-auto min-w-0 max-w-[1500px] px-3 py-3 sm:px-5">
+        <main className="mx-auto min-w-0 max-w-[1500px] px-3 pt-3 pb-9 sm:px-5">
           <p className="mb-2 max-w-3xl text-xs leading-5 text-slate-500">{active.description}</p>
           {activeSection === "inicio" && (
             <section className="mb-3 grid grid-cols-2 border-y border-slate-200 sm:grid-cols-4">
@@ -835,17 +1366,20 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
 
           {activeSection === "estadisticas" && (
             <section className="mb-3 grid grid-cols-2 border-y border-slate-200 sm:grid-cols-4">
-              {[["Casos visibles", String(statisticsCases.length)], ["Casos activos", String(statistics.open)], ["Honorarios", formatCOP(statistics.fees)], ["Recaudado", formatCOP(statistics.paid)]].map(([label, value], index) => <div key={label} className={cn("py-2", index > 0 && "border-l border-slate-200 pl-3")}><p className="text-[10px] text-slate-500">{label}</p><p className="mt-0.5 text-base font-semibold text-slate-900">{value}</p></div>)}
+              {[["Casos visibles", String(statisticsCases.length)], ["Casos activos", String(statistics.open)], ["Honorarios acordados", showPaymentBalance(statisticsCases.some((item) => outstandingFeeBalance(item.fees, item.paid) !== null) ? statistics.fees : null)], ["Recaudado", formatCOP(statistics.paid)]].map(([label, value], index) => <div key={label} className={cn("py-2", index > 0 && "border-l border-slate-200 pl-3")}><p className="text-[10px] text-slate-500">{label}</p><p className="mt-0.5 text-base font-semibold text-slate-900">{value}</p></div>)}
             </section>
           )}
           {activeSection === "estadisticas" && filter === "Hoy" && <p className="mb-2 text-[10px] text-slate-500">Hoy muestra expedientes con movimiento, pago o fecha programada hoy. Los importes son sus totales acumulados.</p>}
 
-          {activeSection === "pagos" && <section className="mb-3 grid grid-cols-2 border-y border-slate-200 sm:grid-cols-4">{[["Expedientes", String(paymentCases.length)], ["Honorarios", formatCOP(paymentCases.reduce((sum, item) => sum + amountValue(item.fees), 0))], ["Cobrado", formatCOP(paymentCases.reduce((sum, item) => sum + amountValue(item.paid), 0))], ["Saldo", formatCOP(paymentCases.reduce((sum, item) => sum + Math.max(0, amountValue(item.fees) - amountValue(item.paid)), 0))]].map(([label, value], index) => <div key={label} className={cn("py-2", index > 0 && "border-l border-slate-200 pl-3")}><p className="text-[10px] text-slate-500">{label}</p><p className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">{value}</p></div>)}</section>}
+          {activeSection === "pagos" && <section className="mb-3 grid grid-cols-2 border-y border-slate-200 sm:grid-cols-4">{[["Expedientes", String(paymentCases.length)], ["Honorarios acordados", showPaymentBalance(paymentBalances.length ? paymentCases.reduce((sum, item) => sum + amountValue(item.fees), 0) : null)], ["Cobrado", formatCOP(paymentCases.reduce((sum, item) => sum + amountValue(item.paid), 0))], ["Saldo con honorarios definidos", showPaymentBalance(paymentBalances.length ? paymentBalances.reduce((sum, balance) => sum + balance, 0) : null)]].map(([label, value], index) => <div key={label} className={cn("py-2", index > 0 && "border-l border-slate-200 pl-3")}><p className="text-[10px] text-slate-500">{label}</p><p className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">{value}</p></div>)}</section>}
 
           {activeSection === "casos" && <section className="border-b border-slate-200">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200">
-              <div className="flex flex-wrap gap-1">{["Lista", "Tablero", "Prospectos", "Cerrados", "Estadisticas", "Pagados"].map((view) => <button key={view} type="button" onClick={() => setCaseView(view)} className={cn("border-b-2 px-2.5 py-2 text-[11px]", caseView === view ? "border-[#315875] font-medium text-[#10263C]" : "border-transparent text-slate-500 hover:text-slate-800")}>{view}</button>)}</div>
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-200 pb-2">
+              <nav aria-label="Vistas de casos" className="flex max-w-full flex-wrap items-center gap-1 rounded-xl bg-[#f1f5f9] p-1">{["Lista", "Tablero", "Prospectos", "Cerrados", "Estadisticas", "Pagados"].map((view) => <button key={view} type="button" aria-pressed={caseView === view} onClick={() => setCaseView(view)} className={cn("min-h-8 rounded-lg px-2.5 py-1 text-[11px] font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#16467a]", caseView === view ? "bg-[#16467a] text-white" : "text-slate-600 hover:bg-white hover:text-[#16467a]")}>{view === "Estadisticas" ? "Estadísticas" : view}</button>)}</nav>
               <button type="button" onClick={() => setAddStatusOpen((value) => !value)} className="px-2 py-2 text-[11px] text-slate-500 hover:text-slate-900">+ Crear estado</button>
+            <nav aria-label="Etapas de expedientes" className="ml-auto flex min-w-0 max-w-full gap-1.5 overflow-x-auto px-0.5 py-1">
+              {[{ id: "Todas", color: "#334155", tint: "#e2e8f0" }, ...registerStages].map((tab) => <button key={tab.id} type="button" onClick={() => { setStageTab(tab.id); setHomeDrilldownScope(null); if (filter.startsWith("Inicio:")) setFilter("Todos"); }} aria-pressed={stageTab === tab.id} style={{ backgroundColor: stageTab === tab.id ? tab.color : tab.tint, color: stageTab === tab.id ? "white" : tab.color, borderBottomColor: tab.color }} className="min-h-8 shrink-0 rounded-full border border-b-2 border-transparent px-3 py-1.5 text-[11px] font-semibold hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#16467a] sm:text-xs">{tab.id}</button>)}
+            </nav>
             </div>
             {addStatusOpen && <div className="border-b border-slate-200 py-2"><form className="flex flex-wrap items-center gap-2" onSubmit={(event) => { event.preventDefault(); const name = statusDraft.trim(); if (name && !statuses.includes(name)) { setStatuses((current) => [...current, name]); setStatusColors((current) => ({ ...current, [name]: statusDraftColor })); } setStatusDraft(""); }}><input autoFocus value={statusDraft} onChange={(event) => setStatusDraft(event.target.value)} placeholder="Nombre del nuevo estado" className="h-8 min-w-0 w-full border border-slate-300 px-2 text-xs outline-none focus:border-[#A1805E] sm:w-56"/><label title="Color del estado" className="flex h-8 items-center gap-1 border border-slate-300 px-1.5 text-[11px] text-slate-500"><input type="color" value={statusDraftColor} onChange={(event) => setStatusDraftColor(event.target.value)} aria-label="Elegir color del estado" className="h-6 w-6 cursor-pointer border-0 bg-transparent p-0"/>Color</label><button className="h-8 bg-[#10263C] px-3 text-xs text-white">Agregar estado</button></form><div className="mt-2 flex flex-wrap gap-2">{statuses.map((status) => <label key={status} className="flex items-center gap-1 border border-slate-200 px-1.5 py-1 text-[10px] text-slate-600"><input type="color" value={statusColors[status] ?? "#e2e8f0"} onChange={(event) => setStatusColors((current) => ({ ...current, [status]: event.target.value }))} aria-label={`Color de ${status}`} className="h-5 w-5 cursor-pointer border-0 bg-transparent p-0"/>{status}</label>)}</div></div>}
           </section>}
@@ -854,60 +1388,83 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
             {activeSection !== "configuracion" && <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 py-2">
               <div className="flex flex-wrap items-center gap-1">
                 {filterOptions[activeSection].map((item) => (
-                  <button key={item} type="button" onClick={() => { setFilter(item); setHomeDrilldownScope(null); if (activeSection === "casos" && item === "Todos") setCaseStatusFilter(""); if (activeSection === "calendario" && item === "Hoy") { setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1)); setCalendarSelectedDate(todayKey); } }} aria-pressed={filter === item} className={cn("px-2.5 py-1.5 text-[11px]", filter === item ? "bg-[#e9edf1] font-medium text-[#10263C]" : "text-slate-500 hover:bg-slate-100")}>{item}</button>
+                  <button key={item} type="button" onClick={() => { setFilter(item); setHomeDrilldownScope(null); if (activeSection === "casos" && item === "Todos") { setCaseStatusFilter(""); setCaseTypeFilter(""); } if (activeSection === "calendario" && item === "Hoy") { setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1)); setCalendarSelectedDate(todayKey); } }} aria-pressed={filter === item} className={cn("px-2.5 py-1.5 text-[11px]", filter === item ? "bg-[#e9edf1] font-medium text-[#10263C]" : "text-slate-500 hover:bg-slate-100")}>{item === "Juan" ? "Juan Pablo" : item}</button>
                 ))}
                 {activeSection === "casos" && homeDrilldownScope && <button type="button" onClick={() => setHomeDrilldownScope(null)} className="border border-slate-300 px-2 py-1 text-[10px] text-slate-600">{homeDrilldownScope} ×</button>}
               </div>
               <div className="flex min-w-0 w-full flex-wrap items-center gap-2 sm:w-auto">
+                {activeSection === "casos" && caseView !== "Estadisticas" && <label className="flex items-center gap-1.5 text-[11px] text-slate-500">Novedad<select aria-label="Ordenar por fecha de la última novedad" value={annotationOrder} onChange={(event) => setAnnotationOrder(event.target.value === "oldest" ? "oldest" : "recent")} className="h-8 border border-slate-300 bg-white px-2 text-[11px] text-[#10263C]"><option value="recent">Más reciente</option><option value="oldest">Más antigua</option></select></label>}
+                {activeSection === "casos" && caseView !== "Estadisticas" && <label className="flex items-center gap-1.5 text-[11px] text-slate-500">Tipo<select aria-label="Filtrar casos por tipo" value={caseTypeFilter} onChange={(event) => setCaseTypeFilter(event.target.value)} className="h-8 max-w-52 border border-slate-300 bg-white px-2 text-[11px] text-[#10263C]"><option value="">Todos los tipos</option>{availableCaseTypes.map((type) => <option key={type}>{type}</option>)}</select></label>}
                 {activeSection === "casos" && <label className="flex items-center gap-1.5 text-[11px] text-slate-500">Estado<select value={caseStatusFilter} onChange={(event) => setCaseStatusFilter(event.target.value)} aria-label="Filtrar casos por estado" className="h-8 max-w-44 border border-slate-300 bg-white px-2 text-[11px] text-[#10263C] outline-none focus:border-[#315875]"><option value="">Todos los estados</option>{availableCaseStatuses.map((status) => <option key={status} value={status}>{status}</option>)}</select></label>}
                 <span className="text-[11px] text-slate-400">{activeSection === "casos" ? visibleCases.length : activeSection === "estadisticas" ? statisticsCases.length : activeSection === "inicio" ? displayHomeCases.length : activeSection === "tareas" ? visibleTasks.length : activeSection === "clientes" ? clients.length : activeSection === "documentos" ? documentCases.length : activeSection === "pagos" ? paymentCases.length : activeSection === "actividad" ? visibleActivity.length : activeSection === "calendario" ? visibleCalendarEvents.length : 0} registros</span>
-                <input value={query} onChange={(event) => setQuery(event.target.value)} aria-label={`Buscar en ${active.title}`} className="h-8 min-w-0 flex-1 border border-slate-300 bg-white px-2 text-xs outline-none focus:border-[#A1805E] sm:w-56 sm:flex-none" placeholder="Buscar..." />
+                <input value={query} onChange={(event) => setQuery(event.target.value)} aria-label={`Buscar en ${active.title}`} className="h-9 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs outline-none focus:border-[#38689b] focus:ring-2 focus:ring-[#dbeafe] sm:w-56 sm:flex-none" placeholder={activeSection === "casos" ? "Buscar expedientes…" : "Buscar…"} />
               </div>
             </div>}
 
-            {activeSection === "casos" && caseView === "Estadisticas" && <section className="border-b border-slate-200 py-4"><h2 className="mb-2 text-sm font-semibold text-slate-900">Casos por tipo</h2><div className="divide-y divide-slate-100">{visibleCaseTypes.map((item) => <div key={item.type} className="flex justify-between gap-4 py-2 text-xs"><span className="text-slate-700">{item.type}</span><span className="font-semibold tabular-nums text-slate-900">{item.count}</span></div>)}{!visibleCaseTypes.length && <p className="py-4 text-xs text-slate-400">No hay casos para estos filtros.</p>}</div></section>}
+            {activeSection === "casos" && caseView === "Estadisticas" && <div className="grid gap-x-8 gap-y-5 border-b border-slate-200 py-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+              <section>
+                <h2 className="mb-2 text-sm font-semibold text-slate-900">Casos por tipo</h2>
+                <div className="grid gap-x-5 sm:grid-cols-2">
+                  {visibleCaseTypes.map(({ name, count }) => <button key={name} type="button" onClick={() => { setCaseTypeFilter(name === "Sin tipo" ? unspecifiedCaseType : name); setCaseView("Lista"); }} className="flex justify-between gap-4 border-b border-slate-100 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 hover:underline"><span>{name}</span><span className="font-semibold tabular-nums text-slate-900">{count}</span></button>)}
+                </div>
+                {!visibleCaseTypes.length && <p className="py-4 text-xs text-slate-400">No hay casos para estos filtros.</p>}
+              </section>
+              <section>
+                <h2 className="mb-2 text-sm font-semibold text-slate-900">Casos por etapa</h2>
+                <div className="divide-y divide-slate-100">{[...caseStages].sort((a, b) => b[1] - a[1]).map(([stage, count]) => <div key={stage} className="flex justify-between gap-4 py-2 text-xs text-slate-700"><span>{stage}</span><span className="font-semibold tabular-nums text-slate-900">{count}</span></div>)}</div>
+              </section>
+            </div>}
 
             {activeSection === "calendario" ? (
               <div className="py-3">
                 <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><button aria-label="Mes anterior" onClick={() => { const month = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() - 1, 1); setCalendarMonth(month); setCalendarSelectedDate(localDateKey(month)); setFilter("Todos"); }} className="h-8 w-8 border border-slate-200">‹</button><button aria-label="Mes siguiente" onClick={() => { const month = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + 1, 1); setCalendarMonth(month); setCalendarSelectedDate(localDateKey(month)); setFilter("Todos"); }} className="h-8 w-8 border border-slate-200">›</button><h2 className="ml-1 text-sm font-semibold capitalize">{calendarMonth.toLocaleDateString("es-CO", { month: "long", year: "numeric" })}</h2></div><button onClick={() => { const now = new Date(); setCalendarMonth(new Date(now.getFullYear(), now.getMonth(), 1)); setCalendarSelectedDate(todayKey); setFilter("Hoy"); }} className="border border-slate-200 px-3 py-1.5 text-xs">Hoy</button></div>
                 <div className="grid grid-cols-7 border-l border-t border-slate-200">{["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"].map((day) => <div key={day} className="border-b border-r border-slate-200 bg-[#f2f4f6] py-2 text-center text-[10px] text-slate-500">{day}</div>)}{calendarDays.map((date) => { const events = visibleCalendarEvents.filter((entry) => entry.date === date); const inMonth = date.slice(0, 7) === `${calendarMonth.getFullYear()}-${String(calendarMonth.getMonth() + 1).padStart(2, "0")}`; return <button key={date} onClick={() => { setCalendarSelectedDate(date); if (date !== todayKey) setFilter("Todos"); }} className={cn("min-h-14 border-b border-r border-slate-200 p-1 text-left hover:bg-slate-50 sm:min-h-16", !inMonth && "bg-slate-50 text-slate-300", calendarSelectedDate === date && "bg-[#edf2f5]")}><span className="text-[10px]">{Number(date.slice(-2))}</span><span className="mt-1 hidden space-y-0.5 sm:block">{events.slice(0, 2).map((entry, index) => <span key={`${entry.caseId}-${index}`} className="block truncate border-l-2 border-[#A1805E] pl-1 text-[9px] text-slate-600">{entry.title}</span>)}{events.length > 2 && <span className="text-[9px] text-slate-400">+{events.length - 2} más</span>}</span>{events.length > 0 && <i className="mt-1 block h-1 w-1 rounded-full bg-[#A1805E] sm:hidden" />}</button>; })}</div>
                 <div className="mt-2 flex flex-wrap items-center justify-end gap-2 border-b border-slate-200 pb-2"><button type="button" disabled={!caseRecords.length} onClick={() => { setNewTask({ title: "", caseId: "", owner: activeUser, priority: "Media", dueDate: calendarSelectedDate, dueTime: "" }); setShowNewTask(true); }} className="border border-slate-300 px-3 py-1.5 text-xs text-[#10263C] disabled:opacity-40">+ Tarea para este día</button><button type="button" disabled={!caseRecords.length} onClick={() => { setCalendarAlertDraft({ caseId: "", title: "", owner: activeUser, time: "", url: "" }); setShowCalendarAlert((open) => !open); }} className="bg-[#10263C] px-3 py-1.5 text-xs text-white disabled:opacity-40">+ Alerta para este día</button></div>
-                {showCalendarAlert && <form onSubmit={createCalendarAlert} className="grid gap-2 border-b border-slate-200 bg-slate-50 px-3 py-3 sm:grid-cols-2"><p className="text-xs font-semibold text-slate-800 sm:col-span-2">Nueva alerta · {calendarSelectedDate}</p><label className="text-[11px] text-slate-600 sm:col-span-2">Asunto<input autoFocus required value={calendarAlertDraft.title} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, title: event.target.value }))} placeholder="Ej. Revisar respuesta de Colpensiones" className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs" /></label><label className="text-[11px] text-slate-600">Expediente<select required value={calendarAlertDraft.caseId} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, caseId: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs"><option value="">Elegir expediente...</option>{caseRecords.map((item) => <option key={item.id} value={item.id}>{item.client} · {item.type}</option>)}</select></label><label className="text-[11px] text-slate-600">Responsable<select value={calendarAlertDraft.owner} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, owner: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs"><option>Juan Valencia</option><option>Luis Hernando Barrios</option></select></label><label className="text-[11px] text-slate-600 sm:col-span-2">Hora (opcional)<input type="time" value={calendarAlertDraft.time} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, time: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs" /></label><label className="text-[11px] text-slate-600 sm:col-span-2">Enlace de audiencia o reunión (opcional)<input type="url" pattern="https://.*" title="Usa un enlace que empiece por https://" value={calendarAlertDraft.url} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, url: event.target.value }))} placeholder="https://..." className="mt-1 h-8 w-full min-w-0 border border-slate-300 bg-white px-2 text-xs" /></label><div className="flex justify-end gap-2 sm:col-span-2"><button type="button" onClick={() => setShowCalendarAlert(false)} className="px-3 py-1.5 text-xs text-slate-600">Cancelar</button><button className="bg-[#10263C] px-3 py-1.5 text-xs text-white">Guardar alerta</button></div></form>}
+                {showCalendarAlert && <form onSubmit={createCalendarAlert} className="grid gap-2 border-b border-slate-200 bg-slate-50 px-3 py-3 sm:grid-cols-2"><p className="text-xs font-semibold text-slate-800 sm:col-span-2">Nueva alerta · {calendarSelectedDate}</p><label className="text-[11px] text-slate-600 sm:col-span-2">Asunto<input autoFocus required value={calendarAlertDraft.title} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, title: event.target.value }))} placeholder="Ej. Revisar respuesta de Colpensiones" className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs" /></label><label className="text-[11px] text-slate-600">Expediente<select required value={calendarAlertDraft.caseId} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, caseId: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs"><option value="">Elegir expediente...</option>{caseRecords.map((item) => <option key={item.id} value={item.id}>{item.client} · {item.type}</option>)}</select></label><label className="text-[11px] text-slate-600">Responsable<select value={calendarAlertDraft.owner} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, owner: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs"><option value={juanOwner}>{displayPlatformPerson(juanOwner)}</option><option>Luis Hernando Barrios</option></select></label><label className="text-[11px] text-slate-600 sm:col-span-2">Hora (opcional)<input type="time" value={calendarAlertDraft.time} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, time: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs" /></label><label className="text-[11px] text-slate-600 sm:col-span-2">Enlace de audiencia o reunión (opcional)<input type="url" pattern="https://.*" title="Usa un enlace que empiece por https://" value={calendarAlertDraft.url} onChange={(event) => setCalendarAlertDraft((current) => ({ ...current, url: event.target.value }))} placeholder="https://..." className="mt-1 h-8 w-full min-w-0 border border-slate-300 bg-white px-2 text-xs" /></label><div className="flex justify-end gap-2 sm:col-span-2"><button type="button" onClick={() => setShowCalendarAlert(false)} className="px-3 py-1.5 text-xs text-slate-600">Cancelar</button><button className="bg-[#10263C] px-3 py-1.5 text-xs text-white">Guardar alerta</button></div></form>}
                 <div className="mt-2 border-t border-slate-200"><h3 className="py-2 text-xs font-semibold">Agenda · {new Date(`${calendarSelectedDate}T00:00:00`).toLocaleDateString("es-CO", { weekday: "long", day: "numeric", month: "long" })}</h3>{visibleCalendarEvents.filter((entry) => entry.date === calendarSelectedDate).map((entry, index) => <button key={`${entry.caseId}-${index}`} onClick={() => { setSelectedCaseId(entry.caseId); setCaseTab(entry.kind === "Tarea" ? "Tareas" : "Propiedades"); }} className="flex w-full justify-between border-t border-slate-100 py-2 text-left text-xs hover:bg-slate-50"><span>{entry.title}</span><span className="text-[10px] text-slate-500">{entry.kind}</span></button>)}{!visibleCalendarEvents.some((entry) => entry.date === calendarSelectedDate) && <p className="py-4 text-xs text-slate-400">No hay eventos para esta fecha.</p>}</div>
-                {filter !== "Hoy" && undatedCases.length > 0 && <div className="mt-2 border-t border-slate-200 pt-2"><h3 className="text-xs font-semibold text-slate-800">Expedientes sin fechas programadas <span className="font-normal text-slate-500">({undatedCases.length})</span></h3><div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">{undatedCases.map((item) => <button key={item.id} type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="text-left text-[11px] text-[#315875] hover:underline">{item.client}</button>)}</div></div>}
+                {filter !== "Hoy" && undatedCases.length > 0 && <div className="mt-2 border-t border-slate-200 pt-2"><h3 className="text-xs font-semibold text-slate-800">Expedientes sin fechas programadas <span className="font-normal text-slate-500">({undatedCases.length})</span></h3><div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">{pageRows(undatedCases).map((item) => <button key={item.id} type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="text-left text-[11px] text-[#315875] hover:underline">{item.client}</button>)}</div></div>}
               </div>
             ) : activeSection === "pagos" ? (
-              <div className="overflow-x-auto"><table className="bv-payment-table w-full min-w-[850px] text-left"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["Cliente / caso", "Honorarios", "Pagado", "Saldo", "Último pago", ""].map((heading) => <th key={heading} className="px-2 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{paymentCases.map((item) => { const latest = payments.filter((payment) => payment.caseId === item.id).sort((a, b) => b.date.localeCompare(a.date))[0]; const paid = amountValue(item.paid); const fees = amountValue(item.fees); return <tr key={item.id}><td className="px-2 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Pagos"); }} className="text-left text-xs font-medium hover:underline">{item.client}</button><span className="block text-[10px] text-slate-500">{item.type} · {item.id}</span></td><td className="px-2 py-2 text-xs">{fees ? formatCOP(fees) : <input aria-label={`Honorarios de ${item.client}`} defaultValue={item.fees} onBlur={(event) => updateCase(item.id, { fees: event.currentTarget.value }, "Actualizó honorarios", event.currentTarget.value)} placeholder="Definir honorarios" className="h-7 w-32 border border-slate-200 px-1" />}</td><td className="px-2 py-2 text-xs">{formatCOP(paid)}</td><td className="px-2 py-2 text-xs">{formatCOP(Math.max(0, fees - paid))}</td><td className="px-2 py-2 text-xs">{latest?.date ?? "Sin pagos"}</td><td className="px-2 py-2"><button onClick={() => { setPaymentForm({ caseId: item.id, amount: "", date: localDateKey(new Date()), note: "" }); setPaymentOpen(true); }} className="border border-slate-300 px-2 py-1 text-[10px]">Registrar abono</button></td></tr>; })}{paymentCases.length === 0 && <tr><td colSpan={6} className="px-2 py-4 text-center text-xs text-slate-500">No hay casos para estos filtros.</td></tr>}</tbody></table></div>
+              <div className="overflow-x-auto"><table className="bv-payment-table w-full min-w-[850px] text-left"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["Cliente / caso", "Honorarios", "Pagado", "Saldo", "Último pago", ""].map((heading) => <th key={heading} className="px-2 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{pageRows(paymentCases).map((item) => { const latest = latestPaymentDates.get(item.id); const paid = amountValue(item.paid); const fees = amountValue(item.fees); return <tr key={item.id}><td className="px-2 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Pagos"); }} className="text-left text-xs font-medium hover:underline">{item.client}</button><span className="block text-[10px] text-slate-500">{item.type} · {item.id}</span></td><td className="px-2 py-2 text-xs">{fees ? formatCOP(fees) : <input aria-label={`Honorarios de ${item.client}`} defaultValue={item.fees} onBlur={(event) => updateCase(item.id, { fees: event.currentTarget.value }, "Actualizó honorarios", event.currentTarget.value)} placeholder="Definir honorarios" className="h-7 w-32 border border-slate-200 px-1" />}</td><td className="px-2 py-2 text-xs">{formatCOP(paid)}</td><td className="px-2 py-2 text-xs">{showPaymentBalance(outstandingFeeBalance(item.fees, item.paid))}</td><td className="px-2 py-2 text-xs">{latest ? latest.split("-").reverse().join("/") : "Sin pagos"}</td><td className="px-2 py-2"><button onClick={() => { setPaymentForm({ caseId: item.id, amount: "", date: localDateKey(new Date()), note: "" }); setPaymentOpen(true); }} className="border border-slate-300 px-2 py-1 text-[10px]">Registrar abono</button></td></tr>; })}{paymentCases.length === 0 && <tr><td colSpan={6} className="px-2 py-4 text-center text-xs text-slate-500">No hay casos para estos filtros.</td></tr>}</tbody></table></div>
             ) : activeSection === "actividad" ? (
-              <div className="divide-y divide-slate-200">{visibleActivity.map((entry) => <article key={entry.historyKey} className="flex justify-between gap-3 py-3"><div className="min-w-0"><p className="text-[10px] text-slate-500">{entry.at} · {entry.by}</p><p className="mt-1 text-xs font-semibold">{entry.action} · {entry.archived ? <span className="text-slate-500">{entry.caseName} (eliminado)</span> : <button onClick={() => { setSelectedCaseId(entry.caseId); setCaseTab("Historial"); }} className="text-[#315875] hover:underline">{entry.caseName}</button>}</p><p className="mt-0.5 whitespace-pre-line text-xs text-slate-600">{entry.detail}</p></div>{!entry.archived && entry.undo && (entry.action !== "Registró pago" || entry.undo.paymentId) && (entry.action !== "Creó tarea" || entry.undo.taskCreateId) && (entry.action !== "Completó tarea" && entry.action !== "Reabrió tarea" || entry.undo.taskState) && <button onClick={() => undoActivity(entry.caseId, entry.timestamp)} className="h-7 shrink-0 border border-slate-300 px-2 text-[10px]">Deshacer</button>}</article>)}{visibleActivity.length === 0 && <p className="py-4 text-xs text-slate-500">No hay movimientos para estos filtros.</p>}</div>
+              <div className="divide-y divide-slate-200">{pageRows(visibleActivity).map((entry) => <article key={entry.historyKey} className="flex justify-between gap-3 py-3"><div className="min-w-0"><p className="text-[10px] text-slate-500">{entry.at} · {entry.by}</p><p className="mt-1 text-xs font-semibold">{entry.action} · {entry.archived ? <span className="text-slate-500">{entry.caseName} (eliminado)</span> : <button onClick={() => { setSelectedCaseId(entry.caseId); setCaseTab("Historial"); }} className="text-[#315875] hover:underline">{entry.caseName}</button>}</p><p className="mt-0.5 whitespace-pre-line text-xs text-slate-600">{entry.detail}</p></div>{!entry.archived && entry.undo && (entry.action !== "Registró pago" || entry.undo.paymentId) && (entry.action !== "Creó tarea" || entry.undo.taskCreateId) && (entry.action !== "Completó tarea" && entry.action !== "Reabrió tarea" || entry.undo.taskState) && <button onClick={() => undoActivity(entry.caseId, entry.timestamp)} className="h-7 shrink-0 border border-slate-300 px-2 text-[10px]">Deshacer</button>}</article>)}{visibleActivity.length === 0 && <p className="py-4 text-xs text-slate-500">No hay movimientos para estos filtros.</p>}</div>
             ) : activeSection === "tareas" ? (
-              <div className="overflow-x-auto"><table className="w-full min-w-[720px] text-left"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["", "Tarea", "Caso vinculado", "Responsable", "Prioridad", "Fecha límite", "Estado"].map((heading) => <th key={heading} className="px-2.5 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{visibleTasks.map((task) => { const linkedCase = caseRecords.find((item) => item.id === task.caseId); return <tr key={task.id} className={cn("hover:bg-slate-50", task.done && "text-slate-400")}><td className="w-8 px-2.5 py-2"><input type="checkbox" checked={task.done} aria-label={task.done ? "Marcar tarea pendiente" : "Completar tarea"} onChange={(event) => toggleTask(task, event.target.checked)} /></td><td className={cn("max-w-64 truncate px-2.5 py-2 text-xs font-medium", task.done ? "line-through" : "text-slate-900")}>{task.title}</td><td className="px-2.5 py-2"><button onClick={() => { if (linkedCase) { setSelectedCaseId(linkedCase.id); setCaseTab("Propiedades"); } }} className="max-w-52 truncate text-left text-xs text-[#315875] hover:underline">{linkedCase?.client ?? "Caso eliminado"}</button></td><td className="px-2.5 py-2 text-xs text-slate-600">{task.owner}</td><td className="px-2.5 py-2 text-xs text-slate-600">{task.priority}</td><td className="px-2.5 py-2 text-xs text-slate-600">{task.dueDate || "Sin fecha"}{task.dueTime ? " " + task.dueTime : ""}</td><td className="px-2.5 py-2 text-xs text-slate-500">{task.done ? `Completada${task.completedBy ? ` por ${task.completedBy}` : ""}` : "Pendiente"}</td></tr>; })}{visibleTasks.length === 0 && <tr><td colSpan={7} className="px-3 py-4 text-center text-xs text-slate-500">{tasks.length ? "No hay tareas para estos filtros." : "Todavía no hay tareas."} <button onClick={() => setShowNewTask(true)} className="ml-1 font-medium text-[#315875] hover:underline">Crear tarea</button></td></tr>}</tbody></table></div>
+              <div className="overflow-x-auto"><table className="w-full min-w-[720px] text-left"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["", "Tarea", "Caso vinculado", "Responsable", "Prioridad", "Fecha límite", "Estado"].map((heading) => <th key={heading} className="px-2.5 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{pageRows(visibleTasks).map((task) => { const linkedCase = caseRecords.find((item) => item.id === task.caseId); return <tr key={task.id} className={cn("hover:bg-slate-50", task.done && "text-slate-400")}><td className="w-8 px-2.5 py-2"><input type="checkbox" checked={task.done} aria-label={task.done ? "Marcar tarea pendiente" : "Completar tarea"} onChange={(event) => toggleTask(task, event.target.checked)} /></td><td className={cn("max-w-64 truncate px-2.5 py-2 text-xs font-medium", task.done ? "line-through" : "text-slate-900")}>{task.title}{task.sourceNoteDate && <span className="mt-0.5 block text-[10px] text-slate-500">Encargo anotado el {displayDate(task.sourceNoteDate)}</span>}</td><td className="px-2.5 py-2"><button onClick={() => { if (linkedCase) { setSelectedCaseId(linkedCase.id); setCaseTab("Propiedades"); } }} className="max-w-52 truncate text-left text-xs text-[#315875] hover:underline">{linkedCase?.client ?? "Caso eliminado"}</button></td><td className="px-2.5 py-2 text-xs text-slate-600">{displayPlatformPerson(task.owner)}</td><td className="px-2.5 py-2 text-xs text-slate-600">{task.priority}</td><td className="px-2.5 py-2 text-xs text-slate-600">{task.dueDate || "Sin fecha"}{task.dueTime ? " " + task.dueTime : ""}</td><td className="px-2.5 py-2 text-xs text-slate-500">{task.done ? `Completada${task.completedBy ? ` por ${task.completedBy}` : ""}` : "Pendiente"}</td></tr>; })}{visibleTasks.length === 0 && <tr><td colSpan={7} className="px-3 py-4 text-center text-xs text-slate-500">{tasks.length ? "No hay tareas para estos filtros." : "Todavía no hay tareas."} <button onClick={() => setShowNewTask(true)} className="ml-1 font-medium text-[#315875] hover:underline">Crear tarea</button></td></tr>}</tbody></table></div>
             ) : activeSection === "inicio" ? (
               <div>
-                <div className="flex items-center justify-between border-b border-slate-200 py-2"><h2 className="text-sm font-semibold text-slate-900">Casos que requieren seguimiento</h2><button onClick={() => openHomeMetric("Inicio: atención")} className="text-[11px] font-medium text-[#315875]">Ver todos <span aria-hidden="true">→</span></button></div>
-                <div className="divide-y divide-slate-100">{displayHomeCases.map((item) => <button key={item.id} type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="grid w-full gap-1 py-3 text-left hover:bg-slate-50 sm:grid-cols-[minmax(180px,1.2fr)_minmax(160px,1fr)_minmax(140px,1fr)_110px] sm:items-center"><span className="truncate text-xs font-semibold text-slate-900">{item.client}</span><span className="truncate text-xs text-slate-600">{item.type}</span><span className="truncate text-xs text-slate-500">{item.alert !== "Sin alerta" ? item.alert : isDueSoon(item) ? "Vence pronto" : !item.history.length ? "Sin actividad" : "Revisar expediente"}{item.alertDate ? ` · ${item.alertDate}` : item.dueDate ? ` · ${item.dueDate}` : ""}</span><span className="justify-self-start px-1.5 py-1 text-[10px] text-slate-700 sm:justify-self-end" style={{ backgroundColor: statusColors[item.status] ?? "#e2e8f0" }}>{item.status}</span></button>)}{displayHomeCases.length === 0 && <p className="py-4 text-center text-xs text-slate-500">No hay casos que coincidan con estos filtros.</p>}</div>
+                <h2 className="border-b border-slate-200 py-2 text-sm font-semibold text-slate-900">Pendientes por expediente</h2>
+                <div className="divide-y divide-slate-100">{pageRows(displayHomeCases).map((item) => {
+                  const reasons = followUps.get(item.id) ?? [];
+                  return <article key={item.id} className="grid gap-2 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
+                    <div className="min-w-0"><button type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="text-left text-xs font-semibold text-slate-900 hover:underline">{item.client}</button><p className="mt-0.5 text-[11px] text-slate-500">{item.id} · {item.type}</p></div>
+                    <ul className="space-y-1">{reasons.map((reason, index) => <li key={index} className="flex flex-wrap items-baseline justify-between gap-x-3 text-xs">
+                      <button type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab(reason.kind === "tarea" ? "Tareas" : "Propiedades"); }} className="text-left text-slate-700 hover:underline">{reason.kind === "tarea" ? "Tarea · " : ""}{reason.label}</button>
+                      {reason.date ? <time dateTime={reason.date} className={cn("tabular-nums", reason.date < todayKey ? "font-semibold text-red-800" : "text-slate-500")}>{reason.date < todayKey ? "Vencido · " : ""}{displayDate(reason.date)}{reason.time ? " · " + reason.time : ""}</time> : <span className="text-[11px] text-slate-500">Sin fecha límite</span>}
+                    </li>)}</ul>
+                  </article>;
+                })}{!displayHomeCases.length && <p className="py-4 text-xs text-slate-500">No hay pendientes para estos filtros.</p>}</div>
               </div>
             ) : activeSection === "estadisticas" ? (
               <div className="grid gap-x-5 lg:grid-cols-2">
                 <DistributionPie title="Casos por tipo" totalLabel={`${statisticsCases.length} expedientes`} entries={statistics.typeFinance.map((item) => ({ label: item.name, value: item.count }))} />
                 <DistributionPie title="Recaudo por tipo" totalLabel="Participación del cobrado" entries={statistics.typeFinance.map((item) => ({ label: item.name, value: item.paid }))} formatValue={formatCOP} />
-                <DistributionPie title="Recaudo por contraparte" totalLabel="Participación del cobrado" entries={statistics.counterpartyFinance.map((item) => ({ label: item.name, value: item.paid }))} formatValue={formatCOP} />
+                <DistributionPie title="Recaudo por grupo de contrapartes" totalLabel="Participación del cobrado" entries={statistics.counterpartyFinance.map((item) => ({ label: item.name, value: item.paid }))} formatValue={formatCOP} />
                 <section className="border-b border-slate-200 py-3 lg:col-span-2">
                   <div className="flex flex-wrap items-baseline justify-between gap-2"><h2 className="text-sm font-semibold text-slate-900">Recaudo por tipo de caso</h2><span className="text-[10px] text-slate-500">Ordenado por dinero cobrado</span></div>
-                  <div className="mt-2 overflow-x-auto"><table className="w-full min-w-[760px] text-left text-[11px]"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["Tipo de caso", "Casos", "Honorarios", "Cobrado", "Saldo", "Promedio cobrado", "Abonos"].map((heading) => <th key={heading} className="px-2 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{statistics.typeFinance.map((item, index) => <tr key={item.name}><td className="px-2 py-2 font-medium text-slate-800">{index === 0 && item.paid > 0 && <span className="mr-1 text-[#A1805E]">●</span>}{item.name}</td><td className="px-2 py-2 tabular-nums">{item.count}</td><td className="px-2 py-2 tabular-nums">{formatCOP(item.fees)}</td><td className="px-2 py-2 font-semibold tabular-nums text-[#10263C]">{formatCOP(item.paid)}</td><td className="px-2 py-2 tabular-nums">{formatCOP(item.balance)}</td><td className="px-2 py-2 tabular-nums">{formatCOP(item.averagePaid)}</td><td className="px-2 py-2 tabular-nums">{item.paymentCount}</td></tr>)}{!statistics.typeFinance.length && <tr><td colSpan={7} className="px-2 py-4 text-slate-500">No hay casos para estos filtros.</td></tr>}</tbody></table></div>
+                  <div className="mt-2 overflow-x-auto"><table className="w-full min-w-[760px] text-left text-[11px]"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["Tipo de caso", "Casos", "Honorarios", "Cobrado", "Saldo", "Promedio cobrado", "Abonos"].map((heading) => <th key={heading} className="px-2 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{statistics.typeFinance.map((item, index) => <tr key={item.name}><td className="px-2 py-2 font-medium text-slate-800">{index === 0 && item.paid > 0 && <span className="mr-1 text-[#A1805E]">●</span>}{item.name}</td><td className="px-2 py-2 tabular-nums">{item.count}</td><td className="px-2 py-2 tabular-nums">{showPaymentBalance(item.balance === null ? null : item.fees)}</td><td className="px-2 py-2 font-semibold tabular-nums text-[#10263C]">{formatCOP(item.paid)}</td><td className="px-2 py-2 tabular-nums">{showPaymentBalance(item.balance)}</td><td className="px-2 py-2 tabular-nums">{formatCOP(item.averagePaid)}</td><td className="px-2 py-2 tabular-nums">{item.paymentCount}</td></tr>)}{!statistics.typeFinance.length && <tr><td colSpan={7} className="px-2 py-4 text-slate-500">No hay casos para estos filtros.</td></tr>}</tbody></table></div>
                   <p className="mt-2 text-[10px] text-slate-500">Cobrado refleja el total pagado de cada expediente; para medir ganancia neta faltaría registrar costos.</p>
                 </section>
                 <section className="border-b border-slate-200 py-3 lg:border-r lg:pr-5"><div className="flex items-baseline justify-between"><h2 className="text-sm font-semibold text-slate-900">Casos por estado</h2><span className="text-[11px] text-slate-400">{statisticsCases.length} expedientes</span></div><div className="mt-2 flex flex-wrap items-center gap-3"><div className="relative h-28 w-28 shrink-0" role="img" aria-label="Gráfico circular de casos por estado" style={{ background: statisticsCases.length ? `conic-gradient(${statistics.gradient})` : "#e2e8f0", borderRadius: "50%" }}><div className="absolute inset-4 flex flex-col items-center justify-center rounded-full bg-[#f8f9fa]"><span className="text-2xl font-semibold text-slate-900">{statisticsCases.length}</span><span className="text-[10px] text-slate-500">casos</span></div></div><div className="min-w-[180px] flex-1 space-y-2">{statistics.statusCounts.map((item) => <div key={item.status} className="flex items-center justify-between gap-3 text-xs"><span className="flex min-w-0 items-center gap-2 text-slate-600"><i className="h-2.5 w-2.5 shrink-0" style={{ backgroundColor: item.color }} /> <span className="truncate">{item.status}</span></span><span className="font-medium text-slate-800">{item.count}</span></div>)}{!statistics.statusCounts.length && <p className="text-xs text-slate-400">No hay casos para estos filtros.</p>}</div></div></section>
                 <section className="border-b border-slate-200 py-3 lg:pl-1"><h2 className="text-sm font-semibold text-slate-900">Casos activos por responsable</h2><div className="mt-2 space-y-2">{statistics.owners.map((item, index) => <div key={item.owner}><div className="mb-1.5 flex justify-between text-xs"><span className="text-slate-600">{item.owner}</span><span className="font-semibold text-slate-900">{item.count}</span></div><div className="h-2 w-full bg-slate-100"><div className="h-full" style={{ width: `${statistics.open ? Math.max(3, (item.count / statistics.open) * 100) : 0}%`, backgroundColor: index === 0 ? "#315875" : "#A1805E" }} /></div></div>)}</div><p className="mt-2 text-[10px] text-slate-400">Un expediente con dos responsables cuenta para ambos.</p></section>
-                <section className="border-b border-slate-200 py-3 lg:col-span-2"><h2 className="text-sm font-semibold text-slate-900">Recaudo por contraparte</h2><div className="mt-2 overflow-x-auto"><table className="w-full min-w-[600px] text-left text-[11px]"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["Contraparte", "Casos", "Honorarios", "Cobrado", "Saldo"].map((heading) => <th key={heading} className="px-2 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{statistics.counterpartyFinance.map((item) => <tr key={item.name}><td className="px-2 py-2 text-slate-800">{item.name}</td><td className="px-2 py-2 tabular-nums">{item.count}</td><td className="px-2 py-2 tabular-nums">{formatCOP(item.fees)}</td><td className="px-2 py-2 font-medium tabular-nums">{formatCOP(item.paid)}</td><td className="px-2 py-2 tabular-nums">{formatCOP(item.balance)}</td></tr>)}{!statistics.counterpartyFinance.length && <tr><td colSpan={5} className="px-2 py-4 text-slate-500">No hay casos para estos filtros.</td></tr>}</tbody></table></div></section>
-                <section className="border-b border-slate-200 py-3 lg:col-span-2"><h2 className="text-sm font-semibold text-slate-900">Honorarios y pagos por caso</h2><div className="mt-2 overflow-x-auto"><table className="w-full min-w-[650px] text-left text-[11px]"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["Cliente", "Tipo", "Honorarios", "Cobrado", "Saldo"].map((heading) => <th key={heading} className="px-2 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{statistics.finance.map((item) => <tr key={item.id}><td className="px-2 py-2 text-slate-800">{item.name}</td><td className="px-2 py-2 text-slate-600">{item.type}</td><td className="px-2 py-2 tabular-nums">{formatCOP(item.fees)}</td><td className="px-2 py-2 font-medium tabular-nums">{formatCOP(item.paid)}</td><td className="px-2 py-2 tabular-nums">{formatCOP(Math.max(0, item.fees - item.paid))}</td></tr>)}{!statistics.finance.length && <tr><td colSpan={5} className="px-2 py-4 text-slate-500">Registra honorarios o pagos para ver estos importes.</td></tr>}</tbody></table></div></section>
+                <section className="border-b border-slate-200 py-3 lg:col-span-2"><h2 className="text-sm font-semibold text-slate-900">Recaudo por grupo de contrapartes</h2><div className="mt-2 overflow-x-auto"><table className="w-full min-w-[600px] text-left text-[11px]"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["Contraparte", "Casos", "Honorarios", "Cobrado", "Saldo"].map((heading) => <th key={heading} className="px-2 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{statistics.counterpartyFinance.map((item) => <tr key={item.name}><td className="px-2 py-2 text-slate-800">{item.name}</td><td className="px-2 py-2 tabular-nums">{item.count}</td><td className="px-2 py-2 tabular-nums">{showPaymentBalance(item.balance === null ? null : item.fees)}</td><td className="px-2 py-2 font-medium tabular-nums">{formatCOP(item.paid)}</td><td className="px-2 py-2 tabular-nums">{showPaymentBalance(item.balance)}</td></tr>)}{!statistics.counterpartyFinance.length && <tr><td colSpan={5} className="px-2 py-4 text-slate-500">No hay casos para estos filtros.</td></tr>}</tbody></table></div></section>
+                <section className="border-b border-slate-200 py-3 lg:col-span-2"><h2 className="text-sm font-semibold text-slate-900">Honorarios y pagos por caso</h2><div className="mt-2 overflow-x-auto"><table className="w-full min-w-[650px] text-left text-[11px]"><thead className="border-b border-slate-200 bg-[#f2f4f6] text-[10px] uppercase text-slate-500"><tr>{["Cliente", "Tipo", "Honorarios", "Cobrado", "Saldo"].map((heading) => <th key={heading} className="px-2 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{pageRows(statistics.finance).map((item) => <tr key={item.id}><td className="px-2 py-2 text-slate-800">{item.name}</td><td className="px-2 py-2 text-slate-600">{item.type}</td><td className="px-2 py-2 tabular-nums">{showPaymentBalance(item.balance === null ? null : item.fees)}</td><td className="px-2 py-2 font-medium tabular-nums">{formatCOP(item.paid)}</td><td className="px-2 py-2 tabular-nums">{showPaymentBalance(item.balance)}</td></tr>)}{!statistics.finance.length && <tr><td colSpan={5} className="px-2 py-4 text-slate-500">Registra honorarios o pagos para ver estos importes.</td></tr>}</tbody></table></div></section>
               </div>
             ) : activeSection === "casos" ? (
-              caseView === "Estadisticas" ? <div className="grid gap-x-10 sm:grid-cols-2">{statuses.filter((status) => visibleCases.some((item) => item.status === status)).map((status) => { const count = visibleCases.filter((item) => item.status === status).length; return <div key={status} className="flex items-center gap-3 border-b border-slate-100 py-2"><span className="w-48 truncate text-xs text-slate-600">{status}</span><span className="h-2" style={{ backgroundColor: statusColors[status], width: `${Math.max(6, count * 25)}px` }} /><span className="text-xs text-slate-500">{count}</span></div>; })}</div> : caseView === "Tablero" ? <div className="flex gap-4 overflow-x-auto py-3">{statuses.filter((status) => visibleCases.some((item) => item.status === status)).map((status) => <section key={status} className="w-60 shrink-0"><h2 className="border-b border-slate-200 py-2 text-xs font-semibold text-slate-700"><span className="mr-1.5 inline-block h-2 w-2" style={{ backgroundColor: statusColors[status] }} />{status}<span className="ml-2 font-normal text-slate-400">{visibleCases.filter((item) => item.status === status).length}</span></h2>{visibleCases.filter((item) => item.status === status).map((item) => <button key={item.id} onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="block w-full border-b border-slate-100 py-2 text-left"><span className="text-xs font-medium text-slate-800">{item.client}</span><span className="mt-0.5 block text-[10px] text-slate-500">{item.type} · {item.owners.join(", ")}</span></button>)}</section>)}</div> : <CaseListTable cases={visibleCases} fields={caseFields} columnOrder={resolvedCaseColumnOrder} counterparties={counterparties} processTypes={processTypes} statuses={statuses} statusColors={statusColors} onOpen={(id) => { setSelectedCaseId(id); setCaseTab("Propiedades"); }} onOpenTab={openCaseTab} onCaseFieldChange={updateTableCaseField} onStatusChange={requestStatusChange} onCustomValueChange={updateCustomValue} onMoveColumn={(sourceId, targetId) => setCaseColumnOrder(moveCaseColumn(resolvedCaseColumnOrder, sourceId, targetId))} />
+              caseView === "Estadisticas" ? <div className="grid gap-x-10 sm:grid-cols-2">{statuses.filter((status) => visibleCases.some((item) => item.status === status)).map((status) => { const count = visibleCases.filter((item) => item.status === status).length; return <div key={status} className="flex items-center gap-3 border-b border-slate-100 py-2"><span className="w-48 truncate text-xs text-slate-600">{status}</span><span className="h-2" style={{ backgroundColor: statusColors[status], width: `${Math.max(6, count * 25)}px` }} /><span className="text-xs text-slate-500">{count}</span></div>; })}</div> : caseView === "Tablero" ? <div className="flex gap-4 overflow-x-auto py-3">{statuses.filter((status) => casePage.some((item) => item.status === status)).map((status) => <section key={status} className="w-60 shrink-0"><h2 className="border-b border-slate-200 py-2 text-xs font-semibold text-slate-700"><span className="mr-1.5 inline-block h-2 w-2" style={{ backgroundColor: statusColors[status] }} />{status}<span className="ml-2 font-normal text-slate-400">{visibleCases.filter((item) => item.status === status).length}</span></h2>{casePage.filter((item) => item.status === status).map((item) => <div key={item.id} className="flex items-center gap-1 border-b border-slate-100"><CasePriorityButton client={item.client} active={Boolean(clientGroups.get(item.id)?.priority)} onChange={() => changeClientPriority(item.id)} /><button type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="min-w-0 flex-1 py-2 text-left hover:underline"><span className="block truncate text-xs font-medium text-slate-800">{item.client}</span><span className="mt-0.5 block text-[10px] text-slate-500">{item.type} · {item.owners.join(", ")}</span></button></div>)}</section>)}</div> : <CaseListTable cases={casePage} clientGroups={clientGroups} onPriority={changeClientPriority} annotationDates={annotationDates} fields={caseFields} columnOrder={resolvedCaseColumnOrder} processTypes={processTypes} statuses={statuses} statusColors={statusColors} onOpen={(id) => { setSelectedCaseId(id); setCaseTab("Propiedades"); }} onOpenTab={openCaseTab} onCaseFieldChange={updateTableCaseField} onStatusChange={requestStatusChange} onCustomValueChange={updateCustomValue} onMoveColumn={(sourceId, targetId) => setCaseColumnOrder(moveCaseColumn(resolvedCaseColumnOrder, sourceId, targetId))} />
             ) : activeSection === "clientes" ? (
-              <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left"><thead className="bg-[#10263C] text-[10px] uppercase text-white"><tr>{["Cliente", "Cédula", "Celular", "Correo", "Expedientes"].map((heading) => <th key={heading} className="px-2.5 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{clients.map((item) => <tr key={item.id} className="hover:bg-slate-50"><td className="px-2.5 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Datos del cliente"); }} className="text-left text-xs font-medium text-[#315875] hover:underline">{item.client}</button></td><td className="px-2.5 py-2 text-xs">{item.nationalId || "—"}</td><td className="px-2.5 py-2 text-xs">{item.phone || "—"}</td><td className="px-2.5 py-2 text-xs">{item.email || "—"}</td><td className="px-2.5 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="text-xs text-[#315875] hover:underline">{caseRecords.filter((record) => (record.nationalId || record.client) === (item.nationalId || item.client)).length} · Abrir expediente</button></td></tr>)}{clients.length === 0 && <tr><td colSpan={5} className="py-4 text-center text-xs text-slate-500">No hay clientes registrados. Crea un caso para registrar un cliente.</td></tr>}</tbody></table></div>
+              <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left"><thead className="bg-[#10263C] text-[10px] uppercase text-white"><tr>{["Cliente", "Cédula", "Ciudad", "Celular", "Contacto alterno", "Correo", "Expedientes"].map((heading) => <th key={heading} className="px-2.5 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{pageRows(clients).map((item) => <tr key={item.id} className="hover:bg-slate-50"><td className="px-2.5 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Datos del cliente"); }} className="text-left text-xs font-medium text-[#315875] hover:underline">{item.client}</button></td><td className="px-2.5 py-2 text-xs">{item.nationalId || <span className="text-amber-800">Sin cédula</span>}</td><td className="px-2.5 py-2 text-xs">{item.clientCity || "—"}</td><td className="px-2.5 py-2 text-xs">{item.phone || "—"}</td><td className="px-2.5 py-2 text-xs">{item.relativePhone || item.additionalPhones?.[0] || "—"}</td><td className="px-2.5 py-2 text-xs">{item.email || "—"}</td><td className="px-2.5 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="text-xs text-[#315875] hover:underline">{(clientGroups.get(item.id)?.cases.length ?? 1)} · Abrir expediente</button></td></tr>)}{clients.length === 0 && <tr><td colSpan={5} className="py-4 text-center text-xs text-slate-500">No hay clientes registrados. Crea un caso para registrar un cliente.</td></tr>}</tbody></table></div>
             ) : activeSection === "documentos" ? (
-              <div className="overflow-x-auto"><table className="w-full min-w-[720px] text-left"><thead className="bg-[#10263C] text-[10px] uppercase text-white"><tr>{["Expediente", "Tipo de proceso", "Documentos", "Carpeta", "Acción"].map((heading) => <th key={heading} className="px-2.5 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{documentCases.map((item) => <tr key={item.id} className="hover:bg-slate-50"><td className="px-2.5 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Documentos"); }} className="text-left text-xs font-medium text-[#315875] hover:underline">{item.client}</button></td><td className="px-2.5 py-2 text-xs">{item.type}</td><td className="px-2.5 py-2 text-xs tabular-nums text-slate-600">{documents.filter((document) => document.caseId === item.id).length}</td><td className="px-2.5 py-2 text-xs text-slate-500">{item.driveUrl ? "Carpeta vinculada" : "Sin carpeta"}</td><td className="px-2.5 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Documentos"); }} className="text-xs text-[#315875] hover:underline">{item.driveUrl ? "Abrir expediente" : "Vincular carpeta"}</button></td></tr>)}{documentCases.length === 0 && <tr><td colSpan={5} className="py-4 text-center text-xs text-slate-500">No hay expedientes para estos filtros.</td></tr>}</tbody></table></div>
+              <div className="overflow-x-auto"><table className="w-full min-w-[720px] text-left"><thead className="bg-[#10263C] text-[10px] uppercase text-white"><tr>{["Expediente", "Tipo de proceso", "Documentos", "Carpeta", "Acción"].map((heading) => <th key={heading} className="px-2.5 py-2 font-medium">{heading}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{pageRows(documentCases).map((item) => <tr key={item.id} className="hover:bg-slate-50"><td className="px-2.5 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Documentos"); }} className="text-left text-xs font-medium text-[#315875] hover:underline">{item.client}</button></td><td className="px-2.5 py-2 text-xs">{item.type}</td><td className="px-2.5 py-2 text-xs tabular-nums text-slate-600">{documents.filter((document) => document.caseId === item.id).length}</td><td className="px-2.5 py-2 text-xs text-slate-500">{item.driveUrl ? "Carpeta vinculada" : "Sin carpeta"}</td><td className="px-2.5 py-2"><button onClick={() => { setSelectedCaseId(item.id); setCaseTab("Documentos"); }} className="text-xs text-[#315875] hover:underline">{item.driveUrl || documents.some((document) => document.caseId === item.id) ? "Abrir documentos" : "Vincular carpeta"}</button></td></tr>)}{documentCases.length === 0 && <tr><td colSpan={5} className="py-4 text-center text-xs text-slate-500">No hay expedientes para estos filtros.</td></tr>}</tbody></table></div>
             ) : activeSection === "configuracion" ? (
               <ConfigurationPanel
                 cases={caseRecords}
@@ -919,11 +1476,11 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
                 documentCategories={documentCategories}
                 caseFields={caseFields}
                 activeUser={activeUser}
-                setActiveUser={setActiveUser}
+                setActiveUser={changeLocalUser}
                 onStatusColorChange={(status, color) => setStatusColors((current) => ({ ...current, [status]: color }))}
                 onAddStatus={(name, color) => { setStatuses((current) => [...current, name]); setStatusColors((current) => ({ ...current, [name]: color })); }}
-                onAddType={(name) => setProcessTypes((current) => [...current, name])}
-                onAddCounterparty={(name) => setCounterparties((current) => [...current, name])}
+                onAddType={registerProcessType}
+                onAddCounterparty={registerCounterparty}
                 onAddDocumentCategory={(name) => setDocumentCategories((current) => [...current, name])}
                 onAddCaseField={(name, type, options) => setCaseFields((current) => current.some((field) => field.name.toLocaleLowerCase() === name.toLocaleLowerCase()) ? current : [...current, { id: `CF-${window.crypto.randomUUID()}`, name, type, options }])}
                 onAddCaseFieldOption={(id, option) => setCaseFields((current) => current.map((field) => field.id !== id || field.options.some((value) => value.toLocaleLowerCase() === option.toLocaleLowerCase()) ? field : { ...field, options: [...field.options, option] }))}
@@ -932,12 +1489,22 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
                 isCloud={Boolean(cloudSnapshot)}
               />
             ) : null}
+            <PageControls total={pageTotal} page={pageIndex} pageSize={pageSize} onPageChange={(index) => setListPage({ key: pageKey, index })} />
           </section>
 
-          {activeSection === "inicio" && <section className="mt-5 border-t border-slate-200 pt-3"><h2 className="text-sm font-semibold text-slate-900">Plazos y actuaciones a vigilar</h2><div className="mt-2 divide-y divide-slate-100">{scopedCases.filter((item) => item.status !== "Cerrado" && (isDueSoon(item) || isAlertDueSoon(item))).sort((a, b) => (a.dueDate || a.alertDate).localeCompare(b.dueDate || b.alertDate)).map((item) => <button key={item.id} onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="flex w-full flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2.5 text-left hover:bg-slate-50"><span className="min-w-0 flex-1"><span className="block truncate text-xs font-semibold text-slate-900">{item.client} · {item.deadlineLabel || "Plazo del proceso"}</span><span className="mt-0.5 block text-[11px] text-slate-600">{item.alertMessage || item.alert || "Revisar el siguiente paso del proceso"}</span></span><span className="shrink-0 text-[10px] text-slate-500">Límite: {item.dueDate || "Sin fecha límite"}{item.alertDate ? ` · Aviso: ${item.alertDate}` : ""}</span></button>)}{!scopedCases.some((item) => item.status !== "Cerrado" && (isDueSoon(item) || isAlertDueSoon(item))) && <p className="py-4 text-xs text-slate-400">No hay plazos ni alertas próximos para revisar.</p>}</div></section>}
 
-          {activeSection === "inicio" && scopedCases.length > 0 && <section className="mt-3 border-t border-slate-200 pt-2"><h2 className="text-xs font-semibold text-slate-800">Expedientes recientes</h2><div className="mt-1 divide-y divide-slate-100">{scopedCases.slice(0, 5).map((item) => <button key={item.id} type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="flex w-full flex-wrap items-center justify-between gap-2 py-1.5 text-left hover:bg-slate-50"><span className="text-xs text-slate-800">{item.client} <span className="text-slate-500">· {item.type}</span></span><span className="text-[10px] text-slate-500">{item.status}</span></button>)}</div></section>}
-          {activeSection === "casos" && visibleCases.some((item) => tasks.some((task) => task.caseId === item.id && !task.done)) && <section className="mt-3 border-t border-slate-200 pt-2"><h2 className="text-xs font-semibold text-slate-800">Tareas pendientes por expediente</h2><div className="mt-1 divide-y divide-slate-100">{visibleCases.map((item) => { const pending = tasks.filter((task) => task.caseId === item.id && !task.done); return pending.length ? <button key={item.id} onClick={() => { setSelectedCaseId(item.id); setCaseTab("Tareas"); }} className="flex w-full items-center justify-between gap-2 py-1.5 text-left hover:bg-slate-50"><span className="min-w-0 truncate text-xs text-slate-800">{item.client}</span><span className="shrink-0 text-[10px] text-[#315875]">{pending.length} pendiente{pending.length === 1 ? "" : "s"} · {pending[0].title}</span></button> : null; })}</div></section>}
+
+          {recentCases.length > 0 && <section className="mt-3 border-t border-slate-200 pt-2">
+            <h2 className="text-xs font-semibold text-slate-800">Novedades recientes</h2>
+            <div className="mt-1 divide-y divide-slate-100">{recentCases.map((item) => {
+              const date = annotationDates.get(item.id)!;
+              return <button key={item.id} type="button" onClick={() => { setSelectedCaseId(item.id); setCaseTab("Propiedades"); }} className="flex w-full flex-wrap items-center justify-between gap-2 py-1.5 text-left hover:bg-slate-50">
+                <span className="text-xs text-slate-800">{item.client} <span className="text-slate-500">· {item.type}</span></span>
+                <time dateTime={date} className="text-[10px] tabular-nums text-slate-500">{date.split("-").reverse().join("/")}</time>
+              </button>;
+            })}</div>
+          </section>}
+          {activeSection === "casos" && caseView !== "Estadisticas" && casePage.some((item) => tasks.some((task) => task.caseId === item.id && !task.done)) && <section className="mt-3 border-t border-slate-200 pt-2"><h2 className="text-xs font-semibold text-slate-800">Tareas pendientes por expediente</h2><div className="mt-1 divide-y divide-slate-100">{casePage.map((item) => { const pending = tasks.filter((task) => task.caseId === item.id && !task.done); return pending.length ? <button key={item.id} onClick={() => { setSelectedCaseId(item.id); setCaseTab("Tareas"); }} className="flex w-full items-center justify-between gap-2 py-1.5 text-left hover:bg-slate-50"><span className="min-w-0 truncate text-xs text-slate-800">{item.client}</span><span className="shrink-0 text-[10px] text-[#315875]">{pending.length} pendiente{pending.length === 1 ? "" : "s"} · {pending[0].title}</span></button> : null; })}</div></section>}
 
 
         </main>
@@ -945,47 +1512,157 @@ export function PlatformWorkspace({ cloudSnapshot, onCloudSave, signedInUser, on
 
       {activeSection === "casos" && caseView === "Lista" && <div ref={fixedCaseScrollRef} aria-label="Desplazamiento horizontal de la tabla de casos" role="region" className="fixed bottom-0 z-30 hidden h-5 overflow-x-auto sm:block border-t border-slate-300 bg-white shadow-[0_-2px_6px_rgba(15,23,42,0.08)]"><div style={{ width: caseTableWidth, height: 1 }} /></div>}
 
-      {showNewTask && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/30 p-3" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNewTask(false); }}><form onSubmit={createTask} className="w-full max-w-lg border border-slate-200 bg-white shadow-xl"><div className="flex items-center justify-between border-b border-slate-200 px-4 py-3"><div><h2 className="text-sm font-semibold text-slate-900">Nueva tarea</h2><p className="mt-0.5 text-[11px] text-slate-500">Asóciala con uno de los casos existentes.</p></div><button type="button" onClick={() => setShowNewTask(false)} aria-label="Cerrar" className="text-lg leading-none text-slate-500">×</button></div><div className="grid gap-3 p-4 sm:grid-cols-2"><label className="text-xs text-slate-600 sm:col-span-2">Tarea<input autoFocus required list="bv-task-title-options" value={newTask.title} onChange={(event) => setNewTask({ ...newTask, title: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-900 outline-none focus:border-[#A1805E]" placeholder="Buscar o escribir una tarea, ej. Presentar demanda" /><datalist id="bv-task-title-options">{taskTitleOptions.map((title) => <option key={title} value={title} />)}</datalist></label><label className="text-xs text-slate-600 sm:col-span-2">Caso relacionado<select required value={newTask.caseId} onChange={(event) => setNewTask({ ...newTask, caseId: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800"><option value="">Elegir un expediente...</option>{caseRecords.map((item) => <option key={item.id} value={item.id}>{item.client} · {item.type} · {item.status}</option>)}</select></label><label className="text-xs text-slate-600">Responsable<select value={newTask.owner} onChange={(event) => setNewTask({ ...newTask, owner: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800"><option>Juan Valencia</option><option>Luis Hernando Barrios</option></select></label><label className="text-xs text-slate-600">Prioridad<select value={newTask.priority} onChange={(event) => setNewTask({ ...newTask, priority: event.target.value as TaskRecord["priority"] })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800"><option>Alta</option><option>Media</option><option>Baja</option></select></label><label className="text-xs text-slate-600 sm:col-span-2">Fecha límite<input type="date" value={newTask.dueDate} onChange={(event) => setNewTask({ ...newTask, dueDate: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" /></label><label className="text-xs text-slate-600 sm:col-span-2">Hora (opcional)<input type="time" value={newTask.dueTime} onChange={(event) => setNewTask({ ...newTask, dueTime: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" /></label></div><div className="flex justify-end gap-2 border-t border-slate-200 px-4 py-3"><button type="button" onClick={() => setShowNewTask(false)} className="px-3 py-2 text-xs text-slate-600">Cancelar</button><button disabled={!caseRecords.length} className="bg-[#10263C] px-3 py-2 text-xs font-medium text-white disabled:opacity-40">Crear tarea</button></div></form></div>}
+      {showNewTask && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/30 p-3" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNewTask(false); }}>
+        <form role="dialog" aria-modal="true" aria-label="Nueva tarea" onSubmit={createTask} onKeyDown={(event) => { if (event.key === "Escape") setShowNewTask(false); }} className="max-h-[calc(100dvh-1.5rem)] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl">
+          <header className="border-b border-slate-200 px-4 py-3">
+            <h2 className="text-sm font-semibold text-[#10263c]">Nueva tarea</h2>
+          </header>
+          <div className="grid gap-3 p-4 sm:grid-cols-2">
+            <label className={cn(caseLabel, "sm:col-span-2")}>Tarea
+              <input autoFocus required list="bv-task-title-options" value={newTask.title} onChange={(event) => setNewTask({ ...newTask, title: event.target.value })} className={caseField} placeholder="Buscar o escribir una tarea" />
+              <datalist id="bv-task-title-options">{taskTitleOptions.map((title) => <option key={title} value={title} />)}</datalist>
+            </label>
+            <label className={cn(caseLabel, "sm:col-span-2")}>Caso relacionado
+              <select required value={newTask.caseId} onChange={(event) => setNewTask({ ...newTask, caseId: event.target.value })} className={caseField}>
+                <option value="">Elegir un expediente</option>
+                {caseRecords.map((item) => <option key={item.id} value={item.id}>{item.client} · {item.type} · {item.status}</option>)}
+              </select>
+            </label>
+            <label className={caseLabel}>Responsable
+              <select value={newTask.owner} onChange={(event) => setNewTask({ ...newTask, owner: event.target.value })} className={caseField}>
+                <option value={juanOwner}>{displayPlatformPerson(juanOwner)}</option><option>Luis Hernando Barrios</option>
+              </select>
+            </label>
+            <label className={caseLabel}>Prioridad
+              <select value={newTask.priority} onChange={(event) => setNewTask({ ...newTask, priority: event.target.value as TaskRecord["priority"] })} className={caseField}>
+                <option>Alta</option><option>Media</option><option>Baja</option>
+              </select>
+            </label>
+            <label className={caseLabel}>Fecha límite
+              <input type="date" value={newTask.dueDate} onChange={(event) => setNewTask({ ...newTask, dueDate: event.target.value })} className={caseField} />
+            </label>
+            <label className={caseLabel}>Hora (opcional)
+              <input type="time" value={newTask.dueTime} onChange={(event) => setNewTask({ ...newTask, dueTime: event.target.value })} className={caseField} />
+            </label>
+          </div>
+          <div className="border-t border-slate-200 px-4 py-3">
+            <CaseFormActions onCancel={() => setShowNewTask(false)} submitLabel="Crear tarea" />
+          </div>
+        </form>
+      </div>}
 
-      {showNewCase && <div className="fixed inset-0 z-[60] bg-slate-950/30" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNewCase(false); }}><form onSubmit={createCase} className="absolute inset-y-0 right-0 flex w-full max-w-[620px] flex-col border-l border-slate-200 bg-white shadow-2xl"><div className="flex items-center justify-between border-b border-slate-200 px-5 py-3"><div><p className="text-[10px] uppercase text-slate-400">Expediente nuevo</p><h2 className="text-base font-semibold text-slate-900">Datos del caso y del cliente</h2></div><button type="button" onClick={() => setShowNewCase(false)} aria-label="Cerrar" className="flex h-8 w-8 items-center justify-center text-xl text-slate-500">×</button></div><div className="flex-1 overflow-y-auto px-5 py-4"><section className="border-b border-slate-200 pb-4"><h3 className="text-xs font-semibold text-slate-800">Información del expediente</h3><div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="text-xs text-slate-600 sm:col-span-2">Nombre completo del cliente<input autoFocus required value={newCase.client} onChange={(event) => setNewCase({ ...newCase, client: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-900 outline-none focus:border-[#A1805E]" placeholder="Nombres y apellidos" /></label><label className="text-xs text-slate-600">Contraparte<select value={newCase.counterparty} onChange={(event) => setNewCase({ ...newCase, counterparty: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800">{counterparties.map((counterparty) => <option key={counterparty}>{counterparty}</option>)}</select></label><label className="text-xs text-slate-600">Estado inicial<select value={newCase.status} onChange={(event) => setNewCase({ ...newCase, status: event.target.value })} style={{ backgroundColor: statusColors[newCase.status] }} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800">{statuses.map((status) => <option key={status}>{status}</option>)}</select></label><label className="text-xs text-slate-600 sm:col-span-2">Tipo de proceso<select value={newCase.type} onChange={(event) => setNewCase({ ...newCase, type: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800">{processTypes.map((type) => <option key={type}>{type}</option>)}</select></label><div className="flex gap-2 sm:col-span-2"><input value={processTypeDraft} onChange={(event) => setProcessTypeDraft(event.target.value)} className="h-8 min-w-0 flex-1 border border-slate-300 px-2 text-xs" placeholder="Agregar otro tipo de proceso"/><button type="button" onClick={() => { const type = processTypeDraft.trim(); if (type && !processTypes.some((item) => item.toLocaleLowerCase() === type.toLocaleLowerCase())) { setProcessTypes((items) => [...items, type]); setNewCase((item) => ({ ...item, type })); setProcessTypeDraft(""); } }} className="border border-slate-300 px-3 text-xs text-slate-700">+ Agregar tipo</button></div><label className="text-xs text-slate-600 sm:col-span-2">Responsable principal<select value={newCase.owner} onChange={(event) => setNewCase({ ...newCase, owner: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800"><option>Juan Valencia</option><option>Luis Hernando Barrios</option></select></label></div></section><section className="py-4"><h3 className="text-xs font-semibold text-slate-800">Identificación y contacto</h3><div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="text-xs text-slate-600">Cédula<input required value={newCase.nationalId} onChange={(event) => setNewCase({ ...newCase, nationalId: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="Número de documento" /></label><label className="text-xs text-slate-600">Celular del cliente<input required type="tel" value={newCase.phone} onChange={(event) => setNewCase({ ...newCase, phone: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="Número de contacto" /></label><label className="text-xs text-slate-600 sm:col-span-2">Correo electrónico<input type="email" value={newCase.email} onChange={(event) => setNewCase({ ...newCase, email: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="correo@ejemplo.com" /></label></div></section><section className="border-t border-slate-200 py-4"><h3 className="text-xs font-semibold text-slate-800">Contacto de familiar cercano</h3><div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="text-xs text-slate-600 sm:col-span-2">Nombre del familiar<input value={newCase.relativeName} onChange={(event) => setNewCase({ ...newCase, relativeName: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="Nombre y apellidos" /></label><label className="text-xs text-slate-600">Celular del familiar<input type="tel" value={newCase.relativePhone} onChange={(event) => setNewCase({ ...newCase, relativePhone: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="Número de contacto" /></label><label className="text-xs text-slate-600">Parentesco<select value={newCase.relativeRelationship} onChange={(event) => setNewCase({ ...newCase, relativeRelationship: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800"><option value="">Seleccionar parentesco</option><option>Madre</option><option>Padre</option><option>Hijo/a</option><option>Hermano/a</option><option>Cónyuge</option><option>Otro familiar</option><option>Otro</option></select></label></div></section>{caseFields.length > 0 && <section className="border-t border-slate-200 py-4"><h3 className="text-xs font-semibold text-slate-800">Campos personalizados</h3><div className="mt-3 grid gap-3 sm:grid-cols-2">{caseFields.map((field) => <label key={field.id} className="text-xs text-slate-600">{field.name}{field.type === "select" ? <select value={newCaseCustomValues[field.id] ?? ""} onChange={(event) => setNewCaseCustomValues((current) => ({ ...current, [field.id]: event.target.value }))} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm"><option value="">Sin definir</option>{field.options.map((option) => <option key={option} value={option}>{option}</option>)}</select> : <input type={field.type} step={field.type === "number" ? "any" : undefined} value={newCaseCustomValues[field.id] ?? ""} onChange={(event) => setNewCaseCustomValues((current) => ({ ...current, [field.id]: event.target.value }))} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm" />}</label>)}</div></section>}</div><div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3"><button type="button" onClick={() => setShowNewCase(false)} className="px-3 py-2 text-xs text-slate-600">Cancelar</button><button className="bg-[#10263C] px-3 py-2 text-xs font-medium text-white">Crear y abrir expediente</button></div></form></div>}
+      {showNewCase && <div className="fixed inset-0 z-[60] bg-slate-950/30" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowNewCase(false); }}><form onSubmit={createCase} className="absolute inset-y-0 right-0 flex w-full max-w-[620px] flex-col border-l border-slate-200 bg-white shadow-2xl"><div className="flex items-center justify-between border-b border-slate-200 px-5 py-3"><div><p className="text-[10px] uppercase text-slate-400">Expediente nuevo</p><h2 className="text-base font-semibold text-slate-900">Datos del caso y del cliente</h2></div><button type="button" onClick={() => setShowNewCase(false)} aria-label="Cerrar" className="flex h-8 w-8 items-center justify-center text-xl text-slate-500">×</button></div><div className="flex-1 overflow-y-auto px-5 py-4"><section className="border-b border-slate-200 pb-4"><h3 className="text-xs font-semibold text-slate-800">Información del expediente</h3><div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="text-xs text-slate-600 sm:col-span-2">Nombre completo del cliente<input autoFocus required value={newCase.client} onChange={(event) => setNewCase({ ...newCase, client: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-900 outline-none focus:border-[#A1805E]" placeholder="Nombres y apellidos" /></label><label className="text-xs text-slate-600">Ciudad del cliente<input value={newCase.clientCity} onChange={(event) => setNewCase({ ...newCase, clientCity: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm" /></label><label className="text-xs text-slate-600">Ciudad del trámite<input value={newCase.filingCity} onChange={(event) => setNewCase({ ...newCase, filingCity: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm" /></label><label className="text-xs text-slate-600">Radicación inicial<input value={newCase.filingNumber} onChange={(event) => setNewCase({ ...newCase, filingNumber: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm" /></label><label className="text-xs text-slate-600">Pestaña del expediente<select value={newCase.stage} onChange={(event) => setNewCase({ ...newCase, stage: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm">{registerStages.map((stage) => <option key={stage.id} value={stage.stored}>{stage.id}</option>)}</select></label><CounterpartyPicker options={counterparties} value={newCase.counterparty} onChange={(counterparty) => setNewCase({ ...newCase, counterparty })} onAdd={registerCounterparty} /><label className="text-xs text-slate-600">Estado inicial<select value={newCase.status} onChange={(event) => setNewCase({ ...newCase, status: event.target.value })} style={{ backgroundColor: statusColors[newCase.status] }} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800">{statuses.map((status) => <option key={status}>{status}</option>)}</select></label><label className="text-xs text-slate-600 sm:col-span-2">Tipo de proceso<select value={newCase.type} onChange={(event) => setNewCase({ ...newCase, type: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800">{processTypes.map((type) => <option key={type}>{type}</option>)}</select></label><div className="flex gap-2 sm:col-span-2"><input value={processTypeDraft} onChange={(event) => setProcessTypeDraft(event.target.value)} className="h-8 min-w-0 flex-1 border border-slate-300 px-2 text-xs" placeholder="Agregar otro tipo de proceso"/><button type="button" onClick={() => { const type = registerProcessType(processTypeDraft); if (type) { setNewCase((item) => ({ ...item, type })); setProcessTypeDraft(""); } }} className="border border-slate-300 px-3 text-xs text-slate-700">+ Agregar tipo</button></div><label className="text-xs text-slate-600 sm:col-span-2">Detalle del asunto<textarea rows={2} value={newCaseSubject} onChange={(event) => setNewCaseSubject(event.target.value)} className="mt-1 block w-full border border-slate-300 p-2 text-xs" /></label><label className="text-xs text-slate-600 sm:col-span-2">Responsable principal<select value={newCase.owner} onChange={(event) => setNewCase({ ...newCase, owner: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800"><option value={juanOwner}>{displayPlatformPerson(juanOwner)}</option><option>Luis Hernando Barrios</option></select></label></div></section><section className="py-4"><h3 className="text-xs font-semibold text-slate-800">Identificación y contacto</h3><div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="text-xs text-slate-600">Cédula<input required inputMode="numeric" value={newCase.nationalId} onChange={(event) => setNewCase({ ...newCase, nationalId: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="Número de documento" /></label><label className="text-xs text-slate-600">Celular del cliente<input required type="tel" value={newCase.phone} onChange={(event) => setNewCase({ ...newCase, phone: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="Número de contacto" /></label><label className="text-xs text-slate-600 sm:col-span-2">Correo electrónico<input type="email" value={newCase.email} onChange={(event) => setNewCase({ ...newCase, email: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="correo@ejemplo.com" /></label></div></section><section className="border-t border-slate-200 py-4"><h3 className="text-xs font-semibold text-slate-800">Contacto de familiar cercano</h3><div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="text-xs text-slate-600 sm:col-span-2">Nombre del familiar<input value={newCase.relativeName} onChange={(event) => setNewCase({ ...newCase, relativeName: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="Nombre y apellidos" /></label><label className="text-xs text-slate-600">Celular del familiar<input type="tel" value={newCase.relativePhone} onChange={(event) => setNewCase({ ...newCase, relativePhone: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" placeholder="Número de contacto" /></label><label className="text-xs text-slate-600">Parentesco<select value={newCase.relativeRelationship} onChange={(event) => setNewCase({ ...newCase, relativeRelationship: event.target.value })} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800"><option value="">Seleccionar parentesco</option><option>Madre</option><option>Padre</option><option>Hijo/a</option><option>Hermano/a</option><option>Cónyuge</option><option>Otro familiar</option><option>Otro</option></select></label></div></section>{caseFields.length > 0 && <section className="border-t border-slate-200 py-4"><h3 className="text-xs font-semibold text-slate-800">Campos personalizados</h3><div className="mt-3 grid gap-3 sm:grid-cols-2">{caseFields.map((field) => <label key={field.id} className="text-xs text-slate-600">{field.name}{field.type === "select" ? <select value={newCaseCustomValues[field.id] ?? ""} onChange={(event) => setNewCaseCustomValues((current) => ({ ...current, [field.id]: event.target.value }))} className="mt-1 h-9 w-full border border-slate-300 bg-white px-2 text-sm"><option value="">Sin definir</option>{field.options.map((option) => <option key={option} value={option}>{option}</option>)}</select> : <input type={field.type} step={field.type === "number" ? "any" : undefined} value={newCaseCustomValues[field.id] ?? ""} onChange={(event) => setNewCaseCustomValues((current) => ({ ...current, [field.id]: event.target.value }))} className="mt-1 h-9 w-full border border-slate-300 px-2 text-sm" />}</label>)}</div></section>}</div>{caseFormError && <p role="alert" className="px-5 py-2 text-xs text-red-800">{caseFormError}</p>}<div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3"><button type="button" onClick={() => { setShowNewCase(false); setCaseFormError(""); }} className="px-3 py-2 text-xs text-slate-600">Cancelar</button><button className="bg-[#10263C] px-3 py-2 text-xs font-medium text-white">Crear y abrir expediente</button></div></form></div>}
 
       {casePendingDeletion && <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/50 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) setDeleteCaseId(null); }}><div role="alertdialog" aria-modal="true" aria-labelledby="delete-case-title" className="w-full max-w-md border border-slate-200 bg-white p-5 shadow-xl"><h2 id="delete-case-title" className="text-sm font-semibold text-slate-900">Eliminar expediente</h2><p className="mt-2 text-xs leading-5 text-slate-600">Se retirará <strong>{casePendingDeletion.client}</strong> de los casos activos junto con sus tareas, alertas, pagos y documentos vinculados. La eliminación y el historial anterior quedarán en Actividad.</p><div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setDeleteCaseId(null)} className="border border-slate-300 px-3 py-2 text-xs">Cancelar</button><button type="button" onClick={() => deleteCase(casePendingDeletion.id)} className="bg-red-700 px-3 py-2 text-xs font-medium text-white hover:bg-red-800">Eliminar caso</button></div></div></div>}
-      {selectedCase && <div className="fixed inset-0 z-[55] bg-slate-950/25" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedCaseId(null); }}><aside role="dialog" aria-modal="true" aria-label={`Expediente de ${selectedCase.client}`} className="absolute inset-y-0 right-0 flex w-full max-w-[620px] flex-col border-l border-slate-200 bg-white shadow-2xl"><div className="flex min-w-0 items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 sm:px-4"><div className="min-w-0 truncate text-[11px] text-slate-500">Casos <span className="mx-1">/</span> {selectedCase.id}</div><div className="flex items-center gap-2"><button type="button" onClick={() => setDeleteCaseId(selectedCase.id)} className="px-2 py-1 text-[11px] text-red-700 hover:bg-red-50">Eliminar caso</button><button onClick={() => setSelectedCaseId(null)} aria-label="Cerrar ficha" className="flex h-8 w-8 items-center justify-center text-xl text-slate-500 hover:bg-slate-100">×</button></div></div><div className="min-w-0 overflow-y-auto px-3 py-4 sm:px-5"><p className="text-[10px] font-medium uppercase text-slate-400">Expediente juridico</p><h2 className="mt-1 break-words text-xl font-semibold text-slate-900">{selectedCase.client}</h2><div className="mt-1 text-xs text-slate-500">{selectedCase.type} · {selectedCase.counterparty}</div>
-        <div className="mt-4 grid gap-x-5 border-y border-slate-200 py-3 sm:grid-cols-2">{[["Alerta", selectedCase.alert], ["Estado", selectedCase.status], ["Honorarios", selectedCase.fees || "Vacío"], ["Pagado", selectedCase.paid || "Vacío"], ["Responsable", selectedCase.owners.join(", ") || "Vacío"], ["Vencimiento", selectedCase.dueDate || "Sin fecha"], ["Última actividad", selectedCase.history[0]?.at || "Sin actividad"]].map(([label, value]) => <div key={label} className="flex min-h-8 items-center gap-2 border-b border-slate-100 text-xs"><span className="w-28 shrink-0 text-slate-500">{label}</span>{label === "Estado" ? <select value={selectedCase.status} onChange={(event) => requestStatusChange(selectedCase.id, event.target.value)} style={{ backgroundColor: statusColors[selectedCase.status] ?? "#e2e8f0" }} className="min-w-0 border-0 px-1.5 py-1 text-xs text-slate-700 outline-none">{statuses.map((status) => <option key={status}>{status}</option>)}</select> : <span className="min-w-0 truncate text-slate-800">{label === "Alerta" && selectedCase.alertDate ? `${value} · ${selectedCase.alertDate}` : value}</span>}</div>)}</div>
-        <div className="mt-4 flex max-w-full gap-0 overflow-x-auto overscroll-x-contain border-b border-slate-200">{["Propiedades", "Historial", "Documentos", "Tareas", "Pagos", "Datos del cliente"].map((tab) => <button key={tab} onClick={() => setCaseTab(tab)} className={cn("shrink-0 whitespace-nowrap border-b-2 px-2 py-2 text-[11px]", caseTab === tab ? "border-[#315875] font-medium text-[#10263C]" : "border-transparent text-slate-500")}>{tab}</button>)}</div>
-        {caseTab === "Propiedades" && <div className="space-y-4 py-4"><section><h3 className="text-sm font-semibold text-slate-800">Anotaciones</h3>{selectedCase.notes.length ? <div className="mt-2 space-y-2">{selectedCase.notes.map((note, index) => <p key={`${index}-${note}`} className="border-l-2 border-[#A1805E] pl-3 text-xs leading-5 text-slate-600">{note}</p>)}</div> : <p className="mt-2 text-xs text-slate-400">Aún no hay anotaciones.</p>}<form onSubmit={addCaseNote} className="mt-3 space-y-2"><div className="grid gap-2 sm:grid-cols-2"><label className="text-[11px] text-slate-500">Fecha de la anotación<input type="date" required value={newNoteDate} onChange={(event) => setNewNoteDate(event.target.value)} className="mt-1 block h-8 w-full border border-slate-300 px-2 text-xs" /></label><label className="text-[11px] text-slate-500">¿A qué refiere?<input required value={newNoteReference} onChange={(event) => setNewNoteReference(event.target.value)} className="mt-1 block h-8 w-full border border-slate-300 px-2 text-xs" placeholder="Llamada, radicación, audiencia..." /></label></div><textarea required minLength={3} value={newNote} onChange={(event) => setNewNote(event.target.value)} rows={3} className="block w-full border border-slate-300 p-2 text-xs outline-none focus:border-[#A1805E]" placeholder="Escribe la anotación"/><div className="flex justify-end"><button className="bg-[#10263C] px-3 py-2 text-xs text-white">Guardar anotación</button></div></form></section><section><h3 className="text-sm font-semibold text-slate-800">Responsables</h3><div className="mt-2 flex flex-wrap gap-3">{["Juan Valencia", "Luis Hernando Barrios"].map((owner) => <label key={owner} className="flex items-center gap-1.5 text-xs text-slate-600"><input type="checkbox" checked={selectedCase.owners.includes(owner)} onChange={(event) => { const owners = event.target.checked ? [...selectedCase.owners, owner] : selectedCase.owners.filter((item) => item !== owner); updateCase(selectedCase.id, { owners }, "Actualizo responsables", owners.join(", ") || "Sin responsable"); }} />{owner}</label>)}</div></section><section><h3 className="text-sm font-semibold text-slate-800">Datos del expediente</h3><div className="mt-2 grid gap-3 sm:grid-cols-2"><label className="text-[11px] text-slate-500">Fecha de vencimiento<input type="date" value={selectedCase.dueDate} onChange={(event) => updateCase(selectedCase.id, { dueDate: event.target.value })} onBlur={(event) => updateCase(selectedCase.id, {}, "Actualizo vencimiento", event.currentTarget.value || "Sin fecha")} className="mt-1 block h-8 w-full border border-slate-300 px-2 text-xs text-slate-800" /></label><label className="text-[11px] text-slate-500">Honorarios acordados<input value={selectedCase.fees} onChange={(event) => updateCase(selectedCase.id, { fees: event.target.value })} onBlur={(event) => updateCase(selectedCase.id, {}, "Actualizo honorarios", event.currentTarget.value || "Vacio")} className="mt-1 block h-8 w-full border border-slate-300 px-2 text-xs text-slate-800" placeholder="$" /></label><div className="text-[11px] text-slate-500">Total pagado<button type="button" onClick={() => setCaseTab("Pagos")} className="mt-1 block h-8 w-full border-b border-slate-200 text-left text-xs font-medium text-[#315875]">{formatCOP(amountValue(selectedCase.paid))} · Ver abonos</button></div></div></section></div>}
-        {caseTab === "Propiedades" && <section className="border-t border-slate-200 py-4"><h3 className="text-sm font-semibold text-slate-800">Clasificación del caso</h3><div className="mt-2 grid gap-3 sm:grid-cols-2"><label className="text-[11px] text-slate-500">Contraparte<input defaultValue={selectedCase.counterparty} onBlur={(event) => updateCaseText(selectedCase.id, "counterparty", event.currentTarget.value, "contraparte")} className="mt-1 block h-8 w-full border border-slate-300 px-2 text-xs text-slate-800" /></label><label className="text-[11px] text-slate-500">Tipo de proceso<select value={selectedCase.type} onChange={(event) => updateCaseText(selectedCase.id, "type", event.target.value, "tipo de proceso")} className="mt-1 block h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-800">{processTypes.map((type) => <option key={type}>{type}</option>)}</select></label></div></section>}
-        {caseTab === "Propiedades" && caseFields.length > 0 && <section className="border-t border-slate-200 py-4"><h3 className="text-sm font-semibold text-slate-800">Campos personalizados</h3><div className="mt-2 grid gap-3 sm:grid-cols-2">{caseFields.map((field) => <label key={field.id} className="text-[11px] text-slate-500">{field.name}<CustomCaseInput field={field} value={selectedCase.customValues?.[field.id] ?? ""} onSave={(value) => updateCustomValue(selectedCase.id, field, value)} ariaLabel={`${field.name} de ${selectedCase.client}`} /></label>)}</div></section>}
-        {caseTab === "Propiedades" && <section id="bv-case-deadline" className="border-t border-slate-200 py-4"><h3 className="text-sm font-semibold text-slate-800">Alerta y recordatorio del proceso</h3><p className="mt-1 text-[11px] text-slate-500">Configura aquí el seguimiento del plazo y el recordatorio asociado a la anotación.</p><div className="mt-2 grid gap-3 sm:grid-cols-2"><label className="text-[11px] text-slate-600">Plazo / hito del proceso<input defaultValue={selectedCase.deadlineLabel ?? ""} onBlur={(event) => updateCase(selectedCase.id, { deadlineLabel: event.currentTarget.value }, "Actualizo hito del proceso", event.currentTarget.value || "Sin hito")} className="mt-1 block h-8 w-full border border-slate-300 px-2 text-xs" placeholder="Ej. Vence término para presentar demanda" /></label><label className="text-[11px] text-slate-600">Fecha límite<input type="date" value={selectedCase.dueDate} onChange={(event) => updateCase(selectedCase.id, { dueDate: event.target.value }, "Actualizo fecha límite", event.target.value || "Sin fecha")} className="mt-1 block h-8 w-full border border-slate-300 bg-white px-2 text-xs" /></label><label className="text-[11px] text-slate-600">Nivel de atención<select value={selectedCase.alert} onChange={(event) => updateCase(selectedCase.id, { alert: event.target.value }, "Cambio nivel de atención", event.target.value)} className="mt-1 block h-8 w-full border border-slate-300 bg-white px-2 text-xs"><option>Sin alerta</option><option>Vence pronto</option><option>Vence hoy</option><option>En seguimiento</option><option>Atención prioritaria</option><option>Revisar con cuidado</option></select></label><label className="text-[11px] text-slate-600">Hora del vencimiento (opcional)<input type="time" value={selectedCase.dueTime ?? ""} onChange={(event) => updateCase(selectedCase.id, { dueTime: event.target.value }, "Actualizo hora del vencimiento", event.target.value || "Sin hora")} className="mt-1 block h-8 w-full border border-slate-300 bg-white px-2 text-xs" /></label><label className="text-[11px] text-slate-600">Avisarme del plazo el<input type="date" value={selectedCase.alertDate ?? ""} onChange={(event) => updateCase(selectedCase.id, { alertDate: event.target.value }, "Actualizo fecha de alerta", event.target.value || "Sin fecha")} className="mt-1 block h-8 w-full border border-slate-300 bg-white px-2 text-xs" /></label><label className="text-[11px] text-slate-600">Recordarme esta anotación el<input type="date" value={newNoteReminderDate} onChange={(event) => setNewNoteReminderDate(event.target.value)} className="mt-1 block h-8 w-full border border-slate-300 bg-white px-2 text-xs" /></label><label className="text-[11px] text-slate-600 sm:col-span-2">Instrucción para Inicio<textarea defaultValue={selectedCase.alertMessage ?? ""} onBlur={(event) => updateCase(selectedCase.id, { alertMessage: event.currentTarget.value }, "Actualizo instrucción de alerta", event.currentTarget.value || "Sin instrucción")} rows={2} className="mt-1 block w-full border border-slate-300 p-2 text-xs" placeholder="Ej. Está por vencerse el plazo. Revisar la siguiente actuación y tener cuidado con el término." /></label></div></section>}
-        {caseTab === "Propiedades" && <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-4"><button type="button" onClick={() => applyAlertAsTask(selectedCase)} disabled={selectedCase.alert === "Sin alerta" && !selectedCase.alertDate && !selectedCase.dueDate && !selectedCase.deadlineLabel?.trim() && !selectedCase.alertMessage?.trim()} className="bg-[#10263C] px-3 py-2 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-40">{tasks.some((task) => task.id === selectedCase.alertTaskId && task.caseId === selectedCase.id) ? "Actualizar tarea de alerta" : "Aplica como tarea"}</button>{tasks.some((task) => task.id === selectedCase.alertTaskId && task.caseId === selectedCase.id) && <button type="button" onClick={() => setCaseTab("Tareas")} className="px-2 py-2 text-xs text-[#315875] hover:underline">Ver tarea vinculada</button>}<span className="text-[11px] text-slate-500">Se guarda en Tareas con la fecha y el responsable del expediente.</span></div>}
-        {caseTab === "Propiedades" && alerts.some((alert) => alert.caseId === selectedCase.id) && <section className="border-b border-slate-200 py-3"><h3 className="text-xs font-semibold text-slate-800">Alertas del calendario</h3><div className="mt-1 divide-y divide-slate-100">{alerts.filter((alert) => alert.caseId === selectedCase.id).sort((a, b) => a.date.localeCompare(b.date)).map((alert) => <div key={alert.id} className="flex flex-wrap justify-between gap-x-3 py-2 text-[11px]"><span className="font-medium text-slate-700">{alert.title}</span><span className="text-slate-500">{alert.date} · {alert.owner} · {alert.done ? `Completada${alert.completedBy ? ` por ${alert.completedBy}` : ""}` : "Pendiente"}{alert.url && <a href={alert.url} target="_blank" rel="noreferrer" className="ml-2 text-[#315875] underline">Abrir enlace</a>}</span></div>)}</div></section>}
-        {caseTab === "Historial" && <div className="divide-y divide-slate-100 py-2">{selectedCase.history.length ? selectedCase.history.map((entry, index) => <article key={`${entry.at}-${index}`} className="py-3"><div className="flex justify-between gap-3 text-[11px] text-slate-500"><span>{entry.by}</span><time>{entry.at}</time></div><p className="mt-1 text-xs font-medium text-slate-800">{entry.action}</p><p className="mt-0.5 text-xs text-slate-600">{entry.detail}</p></article>) : <p className="py-5 text-xs text-slate-500">Los cambios del expediente aparecerán aquí.</p>}</div>}
-        {caseTab === "Documentos" && <section className="py-3">
-          <div className="flex items-center justify-between"><h3 className="text-sm font-semibold text-slate-800">Documentos del expediente</h3><span className="text-[10px] text-slate-500">{documents.filter((document) => document.caseId === selectedCase.id).length} enlaces</span></div>
-          <div className="mt-2 divide-y divide-slate-100">{documents.filter((document) => document.caseId === selectedCase.id).map((document) => <div key={document.id} className="flex items-center justify-between gap-3 py-2 text-xs"><div className="min-w-0"><a href={document.url} target="_blank" rel="noreferrer" className="block truncate font-medium text-[#315875] hover:underline">{document.name} ↗</a><p className="text-[10px] text-slate-500">{document.category} · {document.addedAt} · {document.by}</p></div></div>)}{!documents.some((document) => document.caseId === selectedCase.id) && <p className="py-2 text-xs text-slate-500">Todavía no hay enlaces individuales.</p>}</div>
-          <form onSubmit={addDocument} className="mt-3 grid gap-2 border-t border-slate-200 pt-3 sm:grid-cols-2"><label className="text-[11px] text-slate-600">Nombre<input required value={documentForm.name} onChange={(event) => setDocumentForm((current) => ({ ...current, name: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 px-2 text-xs" placeholder="Ej. Poder firmado" /></label><label className="text-[11px] text-slate-600">Categoría<select value={documentCategories.includes(documentForm.category) ? documentForm.category : documentCategories[0]} onChange={(event) => setDocumentForm((current) => ({ ...current, category: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 bg-white px-2 text-xs">{documentCategories.map((category) => <option key={category}>{category}</option>)}</select></label><label className="text-[11px] text-slate-600 sm:col-span-2">Enlace del documento<input required type="url" value={documentForm.url} onChange={(event) => setDocumentForm((current) => ({ ...current, url: event.target.value }))} className="mt-1 h-8 w-full border border-slate-300 px-2 text-xs" placeholder="https://drive.google.com/..." /></label><button className="h-8 bg-[#10263C] px-3 text-xs text-white sm:col-span-2 sm:justify-self-end">Agregar documento</button></form>
-          <div className="mt-4 border-t border-slate-200 pt-3"><h4 className="text-xs font-semibold text-slate-800">Carpeta de Google Drive</h4>{selectedCase.driveUrl && <a href={selectedCase.driveUrl} target="_blank" rel="noreferrer" className="mt-1 block text-xs text-[#315875]">Abrir carpeta vinculada ↗</a>}<form onSubmit={(event) => { event.preventDefault(); if (driveInput.trim()) { updateCase(selectedCase.id, { driveUrl: driveInput.trim() }, "Vinculó carpeta de Drive", driveInput.trim()); setDriveInput(""); } }} className="mt-2 flex gap-2"><input value={driveInput} onChange={(event) => setDriveInput(event.target.value)} type="url" className="h-8 min-w-0 flex-1 border border-slate-300 px-2 text-xs" placeholder={selectedCase.driveUrl ? "Reemplazar enlace de la carpeta" : "Pegar enlace de Google Drive"} /><button className="bg-[#10263C] px-3 text-xs text-white">Guardar</button></form></div>
-        </section>}
-        {caseTab === "Tareas" && <section className="py-4"><div className="flex items-center justify-between"><h3 className="text-sm font-semibold text-slate-800">Tareas del expediente</h3><button onClick={() => { setNewTask((current) => ({ ...current, caseId: selectedCase.id, owner: activeUser })); setShowNewTask(true); }} className="border border-slate-300 px-2 py-1 text-[10px]">+ Nueva tarea</button></div><div className="mt-2 divide-y divide-slate-100">{tasks.filter((task) => task.caseId === selectedCase.id).map((task) => <div key={task.id} className="flex items-center gap-2 py-2"><input type="checkbox" checked={task.done} aria-label="Cambiar estado de tarea" onChange={(event) => toggleTask(task, event.target.checked)} /><div className="min-w-0 flex-1"><p className={cn("truncate text-xs font-medium", task.done && "text-slate-400 line-through")}>{task.title}</p><p className="text-[10px] text-slate-500">{task.owner} · {task.dueDate || "Sin fecha"}{task.dueTime ? " " + task.dueTime : ""} · {task.priority}</p></div><span className="text-[10px] text-slate-500">{task.done ? "Completada" : "Pendiente"}</span></div>)}{!tasks.some((task) => task.caseId === selectedCase.id) && <p className="py-4 text-xs text-slate-400">No hay tareas asociadas.</p>}</div></section>}
-        {caseTab === "Pagos" && <section className="py-3"><div className="grid gap-3 sm:grid-cols-3"><label className="text-xs text-slate-500">Honorarios acordados<input value={selectedCase.fees} onChange={(event) => updateCase(selectedCase.id, { fees: event.target.value })} className="mt-1 block h-8 w-full border border-slate-300 px-2 text-xs text-slate-800" placeholder="Valor acordado" /></label><div className="text-xs text-slate-500">Cobrado<p className="mt-1 h-8 border-b border-slate-200 py-1 text-sm font-semibold text-slate-900">{formatCOP(amountValue(selectedCase.paid))}</p></div><div className="text-xs text-slate-500">Saldo<p className="mt-1 h-8 border-b border-slate-200 py-1 text-sm font-semibold text-slate-900">{formatCOP(Math.max(0, amountValue(selectedCase.fees) - amountValue(selectedCase.paid)))}</p></div></div><button type="button" onClick={() => { setPaymentForm({ caseId: selectedCase.id, amount: "", date: todayKey, note: "" }); setPaymentOpen(true); }} className="mt-3 bg-[#10263C] px-3 py-2 text-xs text-white">+ Registrar abono</button><div className="mt-3 divide-y divide-slate-100 border-t border-slate-200">{paymentsByCase(selectedCase.id).map((payment) => <div key={payment.id} className="flex justify-between gap-3 py-2 text-xs"><span>{payment.date} · {payment.note || "Abono"}<span className="block text-[10px] text-slate-500">{payment.by}</span></span><span className="font-semibold tabular-nums">{formatCOP(payment.amount)}</span></div>)}{paymentsByCase(selectedCase.id).length === 0 && <p className="py-3 text-xs text-slate-500">No hay abonos registrados.</p>}</div></section>}
-        {caseTab === "Datos del cliente" && <section className="py-4"><div className="flex items-center justify-between border-b border-slate-200 pb-3"><div><h3 className="text-sm font-semibold text-slate-900">{selectedCase.client}</h3><p className="mt-0.5 text-[11px] text-slate-500">Expediente {selectedCase.id}</p></div><span className="text-[10px] text-slate-400">Los cambios se guardan al salir del campo</span></div><div className="mt-4 grid gap-3 sm:grid-cols-2"><label className="text-[11px] text-slate-500 sm:col-span-2">Nombre completo<input defaultValue={selectedCase.client} onBlur={(event) => updateCaseText(selectedCase.id, "client", event.currentTarget.value.toLocaleUpperCase(), "nombre del cliente")} className="mt-1 block h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" /></label><label className="text-[11px] text-slate-500">Cédula<input defaultValue={selectedCase.nationalId ?? ""} onBlur={(event) => updateCaseText(selectedCase.id, "nationalId", event.currentTarget.value, "cédula")} className="mt-1 block h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" /></label><label className="text-[11px] text-slate-500">Celular del cliente<input type="tel" defaultValue={selectedCase.phone ?? ""} onBlur={(event) => updateCaseText(selectedCase.id, "phone", event.currentTarget.value, "celular del cliente")} className="mt-1 block h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" /></label><label className="text-[11px] text-slate-500 sm:col-span-2">Correo electrónico<input type="email" defaultValue={selectedCase.email ?? ""} onBlur={(event) => updateCaseText(selectedCase.id, "email", event.currentTarget.value, "correo del cliente")} className="mt-1 block h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" /></label><div className="border-t border-slate-200 pt-3 sm:col-span-2"><h4 className="text-xs font-semibold text-slate-800">Familiar cercano</h4></div><label className="text-[11px] text-slate-500">Nombre del familiar<input defaultValue={selectedCase.relativeName ?? ""} onBlur={(event) => updateCaseText(selectedCase.id, "relativeName", event.currentTarget.value, "nombre del familiar")} className="mt-1 block h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" /></label><label className="text-[11px] text-slate-500">Celular del familiar<input type="tel" defaultValue={selectedCase.relativePhone ?? ""} onBlur={(event) => updateCaseText(selectedCase.id, "relativePhone", event.currentTarget.value, "celular del familiar")} className="mt-1 block h-9 w-full border border-slate-300 px-2 text-sm text-slate-800" /></label><label className="text-[11px] text-slate-500">Parentesco<select defaultValue={selectedCase.relativeRelationship ?? ""} onChange={(event) => updateCaseText(selectedCase.id, "relativeRelationship", event.target.value, "parentesco")} className="mt-1 block h-9 w-full border border-slate-300 bg-white px-2 text-sm text-slate-800"><option value="">Seleccionar parentesco</option><option>Madre</option><option>Padre</option><option>Hijo/a</option><option>Hermano/a</option><option>Cónyuge</option><option>Otro familiar</option><option>Otro</option></select></label></div></section>}
-      </div></aside></div>}
-      {!selectedCase && !showNewCase && !showNewTask && <>
-        {assistantOpen && <section role="dialog" aria-label="Asistente de gestión" className={cn("fixed bottom-[76px] left-3 z-[70] flex max-h-[min(60vh,440px)] w-[min(340px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-lg sm:left-5", sidebarCollapsed ? "lg:left-[72px]" : "lg:left-[208px]")}>
-          <header className="flex items-center gap-2 border-b border-[#25445f] bg-[#10263C] px-3 py-2"><Image src="/barriosvalencia.png" alt="" width={30} height={30} className="h-7 w-7 shrink-0 rounded-full bg-white object-contain" /><div className="min-w-0 flex-1"><h2 className="text-xs font-semibold text-white">Asistente de gestión BV</h2><p className="text-[10px] text-slate-300">Para {activeUser.startsWith("Juan") ? "Juan" : "Luis"}</p></div><button type="button" onClick={() => setAssistantOpen(false)} aria-label="Cerrar asistente" className="flex h-7 w-7 items-center justify-center rounded-full text-lg text-white hover:bg-white/10">×</button></header>
-          <div className="min-h-0 flex-1 space-y-2 overflow-y-auto bg-[#f7f8fa] p-2.5">
-            <div className="flex items-end gap-1.5"><Image src="/barriosvalencia.png" alt="" width={22} height={22} className="h-[22px] w-[22px] shrink-0 object-contain" /><p className="max-w-[82%] rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] leading-4 text-slate-700">Hola, {activeUser.startsWith("Juan") ? "Juan" : "Luis"}. ¿Qué quieres hacer hoy? Puedo ayudarte con casos, tareas y plazos.</p></div>
-            {assistantMessages.map((message, index) => <div key={`${index}-${message.role}`} className={message.role === "user" ? "flex justify-end" : "flex items-end gap-1.5"}>{message.role === "assistant" && <Image src="/barriosvalencia.png" alt="" width={22} height={22} className="h-[22px] w-[22px] shrink-0 object-contain" />}<div className={message.role === "user" ? "max-w-[82%] rounded-2xl rounded-br-sm bg-[#dceaf1] px-2.5 py-1.5 text-[11px] leading-4 text-[#10263C]" : "max-w-[82%] rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] leading-4 text-slate-700"}><p className="whitespace-pre-wrap">{message.text}</p>{message.role === "assistant" && message.caseIds?.map((caseId) => { const item = caseRecords.find((record) => record.id === caseId); return item ? <button key={caseId} onClick={() => { if (message.action === "select-update") { if (assistantUpdateDraft?.paymentIntent) prepareAssistantFullPayment(item); else { setAssistantUpdateDraft({ caseId: item.id }); setAssistantMessages((current) => [...current, { role: "assistant", text: `Elegiste ${item.client} (${item.id}). ¿Qué dato quieres cambiar? Puedo actualizar estado, responsable, tipo, contraparte, celular, correo o registrar un pago total.` }]); } } else { setSelectedCaseId(item.id); setCaseTab("Propiedades"); setAssistantOpen(false); } }} className="mt-2 block w-full border-t border-slate-100 pt-2 text-left text-xs font-medium text-[#315875] hover:underline">{item.client} · {item.id}<span className="block text-[10px] font-normal text-slate-500">{item.type} · {item.status}</span></button> : null; })}{message.action === "task" && <button onClick={() => { setNewTask((current) => ({ ...current, caseId: "", owner: activeUser })); setActiveSection("tareas"); setShowNewTask(true); setAssistantOpen(false); }} className="mt-2 border-t border-slate-100 pt-2 text-left text-xs font-medium text-[#315875] hover:underline">Abrir creación de tarea</button>}{message.action === "deadlines" && <button onClick={() => { setActiveSection("inicio"); setFilter("Inicio: vencimiento"); setQuery(""); setAssistantOpen(false); }} className="mt-2 border-t border-slate-100 pt-2 text-left text-xs font-medium text-[#315875] hover:underline">Ver plazos y alertas</button>}</div></div>)}
-            {assistantCaseDraft && <section className="ml-8 border border-slate-200 bg-white p-3 text-xs"><h3 className="font-semibold text-slate-900">Borrador del caso</h3><dl className="mt-2 grid grid-cols-[90px_1fr] gap-y-1 text-[11px]"><dt className="text-slate-500">Cliente</dt><dd>{assistantCaseDraft.client || "Sin indicar"}</dd><dt className="text-slate-500">Cédula</dt><dd>{assistantCaseDraft.nationalId || "Sin indicar"}</dd><dt className="text-slate-500">Celular</dt><dd>{assistantCaseDraft.phone || "Sin indicar"}</dd><dt className="text-slate-500">Proceso</dt><dd>{assistantCaseDraft.type && !assistantCaseDraft.indemnityStage && !/^(pendiente|prospecto|cerrado|en consulta)$/i.test(normalizeAssistantText(assistantCaseDraft.type)) ? assistantCaseDraft.type : "Sin definir"}</dd><dt className="text-slate-500">Contraparte</dt><dd>{assistantCaseDraft.counterparty || "Sin indicar"}</dd><dt className="text-slate-500">Responsable</dt><dd>{assistantCaseDraft.owner || activeUser}</dd><dt className="text-slate-500">Estado</dt><dd>Prospecto</dd></dl><div className="mt-3 flex justify-end gap-2 border-t border-slate-100 pt-2"><button type="button" onClick={() => setAssistantCaseDraft(null)} className="px-2 py-1 text-xs text-slate-600">Cancelar</button>{!nextMissingCaseField(assistantCaseDraft) && <button type="button" onClick={confirmAssistantCase} className="bg-[#10263C] px-3 py-1.5 text-xs font-medium text-white">Confirmar y crear</button>}</div></section>}
-            {assistantUpdateDraft && assistantUpdateCase && <section className="ml-8 border border-slate-200 bg-white p-3 text-xs"><h3 className="font-semibold text-slate-900">Actualizar expediente</h3><p className="mt-1 text-[11px] text-slate-600">{assistantUpdateCase.client} · {assistantUpdateCase.id}</p>{assistantUpdateDraft.field && assistantUpdateDraft.value && <dl className="mt-2 grid grid-cols-[90px_1fr] gap-y-1 border-t border-slate-100 pt-2 text-[11px]"><dt className="text-slate-500">Dato</dt><dd>{assistantUpdateLabels[assistantUpdateDraft.field]}</dd><dt className="text-slate-500">Actual</dt><dd>{assistantUpdateDraft.field === "owner" ? assistantUpdateCase.owners.join(", ") : assistantUpdateDraft.field === "note" ? "Se agregará una nota" : assistantUpdateCase[assistantUpdateDraft.field] || "Vacío"}</dd><dt className="text-slate-500">Nuevo</dt><dd>{assistantUpdateDraft.value}</dd></dl>}<div className="mt-3 flex justify-end gap-2 border-t border-slate-100 pt-2"><button type="button" onClick={() => { setAssistantUpdateDraft(null); setAssistantMessages((current) => [...current, { role: "assistant", text: "Cancelé el cambio. El expediente no se modificó." }]); }} className="px-2 py-1 text-xs text-slate-600">Cancelar</button>{assistantUpdateDraft.field && assistantUpdateDraft.value && <button type="button" onClick={confirmAssistantUpdate} className="bg-[#10263C] px-3 py-1.5 text-xs font-medium text-white">Confirmar cambio</button>}</div></section>}
-            {assistantPaymentDraft && assistantPaymentCase && <section className="ml-8 border border-slate-200 bg-white p-3 text-xs"><h3 className="font-semibold text-slate-900">Confirmar pago total</h3><p className="mt-1 text-[11px] text-slate-600">{assistantPaymentCase.client} · {assistantPaymentCase.id}</p><dl className="mt-2 grid grid-cols-[100px_1fr] gap-y-1 border-t border-slate-100 pt-2 text-[11px]"><dt className="text-slate-500">Honorarios</dt><dd>{formatCOP(amountValue(assistantPaymentCase.fees))}</dd><dt className="text-slate-500">Ya pagado</dt><dd>{formatCOP(amountValue(assistantPaymentCase.paid))}</dd><dt className="text-slate-500">Pago a registrar</dt><dd className="font-semibold">{formatCOP(assistantPaymentBalance)}</dd></dl><label className="mt-2 block text-[11px] text-slate-600">Fecha del pago<input type="date" value={assistantPaymentDraft.date} onChange={(event) => setAssistantPaymentDraft({ ...assistantPaymentDraft, date: event.target.value })} className="mt-1 h-8 w-full border border-slate-300 px-2 text-xs" /></label><div className="mt-3 flex justify-end gap-2 border-t border-slate-100 pt-2"><button type="button" onClick={() => setAssistantPaymentDraft(null)} className="px-2 py-1 text-xs text-slate-600">Cancelar</button><button type="button" disabled={!assistantPaymentDraft.date || !assistantPaymentBalance} onClick={confirmAssistantPayment} className="bg-[#10263C] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40">Registrar pago</button></div></section>}
-            {!assistantMessages.length && <div className="flex flex-wrap gap-1.5 pl-8"><button onClick={() => { setAssistantCaseDraft({ owner: activeUser }); setAssistantMessages([{ role: "assistant", text: fieldQuestions.client }]); }} className="border border-slate-300 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-100">Crear caso</button><button onClick={() => { setAssistantUpdateDraft({}); setAssistantMessages([{ role: "assistant", text: "¿Qué expediente quieres actualizar? Escribe el nombre del cliente, la cédula o el número BV." }]); }} className="border border-slate-300 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-100">Actualizar caso</button><button onClick={() => setAssistantQuery("Buscar caso de ")} className="border border-slate-300 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-100">Buscar caso</button><button onClick={() => setAssistantQuery("Crear tarea")} className="border border-slate-300 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-100">Crear tarea</button><button onClick={() => setAssistantQuery("plazos y alertas")} className="border border-slate-300 bg-white px-2 py-1 text-[10px] text-slate-600 hover:bg-slate-100">Revisar plazos</button></div>}
-            {!assistantMessages.length && <p className="pl-7 text-[9px] leading-3 text-slate-500">Funciona en este navegador. Los mensajes no se envían a un servicio de IA.</p>}
-          </div>
-          <form ref={assistantEndRef} onSubmit={sendAssistantMessage} className="flex items-center gap-1.5 border-t border-slate-200 bg-white p-2"><label className="sr-only" htmlFor="assistant-case-search">Escribe una solicitud</label><input id="assistant-case-search" autoFocus value={assistantQuery} onChange={(event) => setAssistantQuery(event.target.value)} className="h-8 min-w-0 flex-1 rounded-full border border-slate-300 px-3 text-[11px] outline-none focus:border-[#A1805E]" placeholder="Escribe tu solicitud..." /><button disabled={!assistantQuery.trim()} className="h-8 rounded-full bg-[#10263C] px-3 text-[11px] font-medium text-white disabled:opacity-40">Enviar</button></form>
-        </section>}
-        <button type="button" onClick={() => setAssistantOpen((open) => !open)} aria-label={assistantOpen ? "Cerrar asistente" : `Abrir asistente de gestión para ${activeUser}`} title={`Asistente de gestión BV · ${activeUser}`} className={cn("fixed bottom-0 left-3 z-[70] flex items-end gap-1.5 bg-transparent p-0 text-left transition hover:-translate-y-0.5 sm:left-5", sidebarCollapsed ? "lg:left-[72px]" : "lg:left-[208px]")}><Image src={activeUser.startsWith("Juan") ? "/images/animado/juan animado.png" : "/images/animado/luis animado.png"} alt="" width={52} height={70} className="h-[70px] w-[52px] shrink-0 object-contain object-bottom drop-shadow-sm" /><span className="mb-3 flex h-10 items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 pr-3 shadow-md"><Image src="/barriosvalencia.png" alt="" width={24} height={24} className="h-6 w-6 shrink-0 object-contain" /><span className="text-[11px] font-semibold text-[#10263C]">Asistente BV</span></span></button>
-      </>}
+      {selectedCase && <CaseDetailPanel
+        key={selectedCase.id}
+        item={selectedCase}
+        related={selectedClientGroup?.cases ?? [selectedCase]}
+        tab={caseTab}
+        statuses={statuses}
+        statusColor={statusColors[selectedCase.status]}
+        focusDeadline={deadlineEditorCase === selectedCase.id}
+        overlayOpen={Boolean(showNewTask || paymentOpen || casePendingDeletion)}
+        onTabChange={selectCaseTab}
+        onStageChange={(stage) => moveCaseToStage(selectedCase, stage)}
+        onStatusChange={(status) => requestStatusChange(selectedCase.id, status)}
+        onRelatedCase={(caseId) => openCaseTab(caseId, "Propiedades")}
+        onRequestDelete={() => setDeleteCaseId(selectedCase.id)}
+        onClose={closeCase}
+      >
+        {caseTab === "Propiedades" && <CaseProperties
+          item={selectedCase}
+          today={todayKey}
+          fields={caseFields.filter((field) => field.id !== "local_tipo")}
+          counterparties={counterparties}
+          processTypes={processTypes}
+          calendarAlerts={alerts.filter((alert) => alert.caseId === selectedCase.id).sort((a, b) => a.date.localeCompare(b.date))}
+          alertTask={tasks.find((task) => task.id === selectedCase.alertTaskId && task.caseId === selectedCase.id)}
+          editingDeadline={deadlineEditorCase === selectedCase.id}
+          onChange={(patch, action, detail) => updateCase(selectedCase.id, patch, action, detail)}
+          onAddAnnotation={(draft) => addCaseNote(selectedCase.id, draft)}
+          onAddCounterparty={registerCounterparty}
+          onApplyAlertAsTask={() => applyAlertAsTask(selectedCase)}
+          onOpenTasks={() => selectCaseTab("Tareas")}
+        />}
+        {caseTab === "Historial" && <CaseSection title="Historial de cambios">
+          {selectedCase.history.length ? <ol className="mt-2 divide-y divide-slate-100">
+            {selectedCase.history.map((entry, index) => <li key={entry.at + "-" + index} className="py-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                <p className="text-[13px] font-semibold text-slate-800">{entry.action}</p>
+                <time className="text-[11px] text-slate-500">{entry.at}</time>
+              </div>
+              {entry.detail && <p className="mt-0.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-600">{visibleCaseText(entry.detail)}</p>}
+              <p className="mt-1 text-[11px] text-slate-500">{displayPlatformPerson(entry.by)}</p>
+            </li>)}
+          </ol> : <p className="mt-2 text-xs text-slate-500">Todavía no hay cambios registrados.</p>}
+        </CaseSection>}
+        {caseTab === "Documentos" && <CaseDocuments
+          categories={documentCategories}
+          documents={documents.filter((document) => document.caseId === selectedCase.id)}
+          driveUrl={selectedCase.driveUrl}
+          driveFolderUrl={selectedCase.driveFolderUrl}
+          onAddDocument={(draft) => addDocument(selectedCase.id, draft)}
+          onSaveDrive={(url) => { if (url !== selectedCase.driveUrl) updateCase(selectedCase.id, { driveUrl: url, ...(googleDriveFolderId(url) ? { driveFolderUrl: "" } : {}) }, "Vinculó carpeta de Drive", url); }}
+          onUpload={onDriveUpload ? (file, category) => uploadDocument(selectedCase.id, file, category) : undefined}
+          onDownload={onDriveDownload}
+        />}
+        {caseTab === "Tareas" && <CaseSection title="Tareas del expediente" action={<button type="button" className={casePrimaryButton} onClick={() => {
+          setNewTask({ caseId: selectedCase.id, owner: activeUser, title: "", priority: "Media", dueDate: "", dueTime: "" });
+          setShowNewTask(true);
+        }}>Nueva tarea</button>}>
+          <ul className="mt-2 divide-y divide-slate-100">
+            {tasks.filter((task) => task.caseId === selectedCase.id).map((task) => <li key={task.id} className="flex items-start justify-between gap-2 py-3">
+              <label className="flex min-w-0 items-start gap-2.5">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-[#16467a]" checked={task.done} aria-label={"Completar tarea " + task.title} onChange={(event) => toggleTask(task, event.target.checked)} />
+                <span className="min-w-0">
+                  <span className={cn("block break-words text-[13px] font-medium text-slate-800", task.done && "line-through text-slate-500")}>{task.title}</span>
+                  <span className="mt-1 block text-[11px] leading-tight text-slate-500">{[displayPlatformPerson(task.owner), task.dueDate ? displayDate(task.dueDate) : "Sin fecha límite", task.dueTime, task.priority].filter(Boolean).join(" · ")}</span>
+                </span>
+              </label>
+              <span className={cn("shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium", task.done ? "bg-emerald-50 text-emerald-800" : "bg-blue-50 text-blue-800")}>{task.done ? "Completada" : "Pendiente"}</span>
+            </li>)}
+          </ul>
+          {!tasks.some((task) => task.caseId === selectedCase.id) && <p className="mt-2 text-xs text-slate-500">No hay tareas asociadas.</p>}
+        </CaseSection>}
+        {caseTab === "Pagos" && <>
+          <CaseSection title="Honorarios" actionLabel={selectedCase.fees ? "Editar honorarios" : "Agregar honorarios"} renderEditor={(close) => <form aria-label="Editar honorarios" className="space-y-3" onSubmit={(event) => {
+            event.preventDefault();
+            const fees = String(new FormData(event.currentTarget).get("fees") || "").trim();
+            if (fees !== selectedCase.fees) updateCase(selectedCase.id, { fees }, "Actualizó honorarios", fees || "Sin definir");
+            close();
+          }}>
+            <label className={caseLabel}>Honorarios acordados<input autoFocus inputMode="numeric" name="fees" defaultValue={selectedCase.fees} className={caseField} placeholder="Valor acordado" /></label>
+            <CaseFormActions onCancel={close} />
+          </form>}>
+            <CaseFacts className="mt-3 sm:grid-cols-3" items={[
+              { label: "Honorarios acordados", value: formatCaseAmount(selectedCase.fees, "Por definir") },
+              { label: "Cobrado", value: formatCOP(amountValue(selectedCase.paid)) },
+              { label: "Saldo", value: showPaymentBalance(outstandingFeeBalance(selectedCase.fees, selectedCase.paid)) },
+            ]} />
+          </CaseSection>
+          <CaseSection title="Abonos" action={<button type="button" className={casePrimaryButton} onClick={() => { setPaymentForm({ caseId: selectedCase.id, amount: "", date: todayKey, note: "" }); setPaymentOpen(true); }}>Registrar abono</button>}>
+            <ul className="mt-2 divide-y divide-slate-100">
+              {paymentsByCase(selectedCase.id).map((payment) => <li key={payment.id} className="flex items-start justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <p className="break-words text-[13px] font-medium text-slate-800">{payment.note || "Abono"}</p>
+                  <p className="mt-0.5 text-[11px] text-slate-500"><time dateTime={payment.date}>{displayDate(payment.date)}</time> · {displayPlatformPerson(payment.by)}</p>
+                </div>
+                <p className="shrink-0 text-xs font-semibold tabular-nums text-[#10263c]">{formatCOP(payment.amount)}</p>
+              </li>)}
+            </ul>
+            {!paymentsByCase(selectedCase.id).length && <p className="mt-2 text-xs text-slate-500">No hay abonos registrados.</p>}
+          </CaseSection>
+        </>}
+        {caseTab === "Datos del cliente" && <>
+          <CaseContactDetails item={selectedCase} onChange={(patch, action, detail) => updateCase(selectedCase.id, patch, action, detail)} />
+          <AdditionalPhones phones={selectedCase.additionalPhones ?? []} labels={selectedCase.additionalPhoneLabels} primary={selectedCase.phone} relative={selectedCase.relativePhone} onSave={(additionalPhones) => {
+            const additionalPhoneLabels = Object.fromEntries(Object.entries(selectedCase.additionalPhoneLabels ?? {}).filter(([phone]) => additionalPhones.includes(phone)));
+            updateCase(selectedCase.id, { additionalPhones, additionalPhoneLabels }, "Actualizó teléfonos adicionales", "Datos del cliente");
+          }} />
+          <HistoryLaborPassword caseId={selectedCase.id} />
+        </>}
+      </CaseDetailPanel>}
     </div>
   );
 }

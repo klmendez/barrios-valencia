@@ -33,9 +33,9 @@ a {
     --btn-hover-bg: #152A42;
     --btn-hover-fg: #F5F4F2;
     --btn-border: var(--btn-fg);
-    --btn-radius: 0px;
+    --btn-radius: 999px;
 
-    @apply relative inline-flex items-center justify-center border px-4 py-2 text-sm font-display font-semibold uppercase tracking-[0.08em] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#152A42] disabled:cursor-not-allowed disabled:opacity-60;
+    @apply relative inline-flex items-center justify-center border px-6 py-3 text-sm font-display font-semibold tracking-[-0.01em] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#152A42] disabled:cursor-not-allowed disabled:opacity-60;
 
     border-radius: var(--btn-radius);
     border-color: var(--btn-border);
@@ -92,12 +92,22 @@ a {
 }
 
 [data-bv-platform] table thead {
-  background-color: #10263c;
-  color: #fff;
+  background-color: #eef2f6;
+  color: #34465b;
 }
 
 [data-bv-platform] table thead th {
+  color: #34465b;
+  border-bottom: 1px solid #d8e0e8;
+}
+
+[data-bv-platform] .bv-case-table thead {
+  background-color: #10263c;
+}
+
+[data-bv-platform] .bv-case-table thead th {
   color: #fff;
+  border-bottom-color: #25445f;
 }
 
 [data-bv-platform] table tbody td,
@@ -119,7 +129,21 @@ a {
 }
 
 [data-bv-platform] .bv-case-table tbody td[data-column="status"] {
-  background-color: #f2f0f8;
+  background-color: #f8fafc;
+}
+
+@media (min-width: 640px) {
+  [data-bv-platform] .bv-case-table :is(th, td)[data-column="client"] {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    box-shadow: 1px 0 #d8e0e8;
+  }
+
+  [data-bv-platform] .bv-case-table th[data-column="client"] {
+    background-color: #10263c;
+    z-index: 2;
+  }
 }
 
 [data-bv-platform] .bv-case-table tbody td[data-column="alert"] {

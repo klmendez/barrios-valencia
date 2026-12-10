@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { google, drive_v3 } from "googleapis";
+import type { drive_v3 } from "googleapis";
 import { Resend } from "resend";
 import { Readable } from "node:stream";
+import { getDriveClient } from "@/lib/google-drive-server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,7 +14,6 @@ const requiredEnv = [
   "GOOGLE_DRIVE_FOLDER_ID",
 ];
 
-let cachedDrive: drive_v3.Drive | null = null;
 const resendClient = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
 function assertEnv() {
@@ -21,20 +21,6 @@ function assertEnv() {
   if (missing.length) {
     throw new Error(`Faltan variables de entorno: ${missing.join(", ")}`);
   }
-}
-
-function getDriveClient(): drive_v3.Drive {
-  if (cachedDrive) {
-    return cachedDrive;
-  }
-
-  assertEnv();
-
-  const auth = new google.auth.OAuth2(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET);
-  auth.setCredentials({ refresh_token: process.env.GOOGLE_REFRESH_TOKEN });
-
-  cachedDrive = google.drive({ version: "v3", auth });
-  return cachedDrive;
 }
 
 function sanitizeName(value: string) {
@@ -174,7 +160,9 @@ async function sendNotificationEmail(payload: {
 
 export async function POST(request: NextRequest) {
   try {
+    assertEnv();
     const drive = getDriveClient();
+    if (!drive) throw new Error("La conexión de Google Drive requiere configuración.");
     const formData = await request.formData();
 
     const name = formData.get("name")?.toString().trim() ?? "";

@@ -1,4 +1,5 @@
-import type { PlatformSnapshot } from "./platform-types";
+import { caseCounterparties, counterpartyKey, normalizeCounterpartyCatalog } from "./case-counterparties.mjs";
+import type { CounterpartyValue, PlatformSnapshot } from "./platform-types";
 
 type Choice = "report" | "local" | "remote";
 type MergeResult = { snapshot: PlatformSnapshot; conflicts: string[] };
@@ -29,6 +30,20 @@ export function mergeConcurrentSnapshots(base: PlatformSnapshot, local: Platform
     if (same(theirs, before)) return mine;
 
     const key = path.at(-1) ?? "";
+    if (key === "counterparty") {
+      const prior = new Set(caseCounterparties(before as CounterpartyValue | undefined).map(counterpartyKey));
+      const localNames = caseCounterparties(mine as CounterpartyValue | undefined);
+      const remoteNames = caseCounterparties(theirs as CounterpartyValue | undefined);
+      const localKeys = new Set(localNames.map(counterpartyKey));
+      const remoteKeys = new Set(remoteNames.map(counterpartyKey));
+      return caseCounterparties([...remoteNames, ...localNames].filter((name) => {
+        const id = counterpartyKey(name);
+        return !prior.has(id) || (localKeys.has(id) && remoteKeys.has(id));
+      }));
+    }
+    if (key === "counterparties" && Array.isArray(mine) && Array.isArray(theirs)) {
+      return normalizeCounterpartyCatalog([...theirs, ...mine]);
+    }
     if (Array.isArray(mine) && Array.isArray(theirs)) {
       if (entityKeys.has(key)) {
         const prior = Array.isArray(before) ? before : [];
